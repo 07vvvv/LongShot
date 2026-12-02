@@ -1,6 +1,6 @@
 param(
     [string]$Repo = "07vvvv/LongShot",
-    [string]$Version = "1.3.9",
+    [string]$Version = "1.4.0",
     [string]$Tag = "",
     [switch]$SkipBuild,
     [switch]$SkipRelease
@@ -19,7 +19,7 @@ try {
     }
 
     $project = Join-Path $projectRoot "src\LongShot\LongShot.csproj"
-    $publishDir = Join-Path $projectRoot "dist\publish-$Tag\win-x64"
+    $publishDir = Join-Path $projectRoot "dist\LongShot-$Version\win-x64"
     if (-not $SkipBuild) {
         Write-Host "==> Publishing $Tag" -ForegroundColor Cyan
         dotnet publish $project -c Release -r win-x64 --self-contained true `
@@ -40,17 +40,17 @@ try {
         throw "Missing $exe. Build the release first."
     }
 
-    $releaseDir = Join-Path $projectRoot "dist\github-$Tag"
-    New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
-    $zipName = "LongShot-$Tag-win-x64.zip"
-    $zip = Join-Path $releaseDir $zipName
-    if (Test-Path -LiteralPath $zip) {
-        Remove-Item -LiteralPath $zip -Force
+    & (Join-Path $PSScriptRoot "scripts\package-release.ps1") -Version $Version
+    if ($LASTEXITCODE -ne 0) {
+        throw "Release packaging failed."
     }
-    Compress-Archive -Path $exe -DestinationPath $zip -Force
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
+    $zipName = "LongShot-v$Version-win-x64.zip"
+    $zip = Join-Path $projectRoot "dist\LongShot-$Version\$zipName"
     $sha = $zip + ".sha256"
-    "$hash  $zipName" | Set-Content -LiteralPath $sha -Encoding ascii
+    if (-not (Test-Path -LiteralPath $zip) -or -not (Test-Path -LiteralPath $sha)) {
+        throw "Release package or SHA-256 file is missing."
+    }
+    $hash = (Get-Content -LiteralPath $sha -Raw -Encoding ASCII).Trim().Split(" ")[0]
     Write-Host "    $zipName" -ForegroundColor Green
     Write-Host "    SHA256 $hash"
 

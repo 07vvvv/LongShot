@@ -23,6 +23,7 @@ internal static class HeadlessCaptureTestRunner
 		int failed = 0;
 		RunCase("快速滚动", FastBurst, ref passed, ref failed);
 		RunCase("快速滚动 + 延迟绘制", DeferredPaint, ref passed, ref failed);
+		RunCase("快速滚动后立即完成", FastBurstThenFinish, ref passed, ref failed);
 		RunCase("目标忽略滚轮", IgnoredWheel, ref passed, ref failed);
 		RunCase("滚轮投递失败", DeliveryFailure, ref passed, ref failed);
 		RunCase("滚轮回放异常失败闭合", PumpExceptionFailsClosed, ref passed, ref failed);
@@ -101,6 +102,37 @@ internal static class HeadlessCaptureTestRunner
 			&& !form.GapDetectedForTest
 			&& contentOk;
 		return (pass, $"延迟绘制后补齐 {form.RowsForTest}/{expectedRows} 行，光标 {form.CursorForTest}，内容一致={contentOk}");
+	}
+
+	private static (bool Pass, string Detail) FastBurstThenFinish()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 4701);
+		ImmediateScrollTarget target = new ImmediateScrollTarget(page, rowsPerWheelStep: 24);
+		using RegionSelectorForm form = CreateHeadlessForm(target.Read, target.Post);
+		form.SuppressOutputForTest = true;
+		bool contentOk = false;
+		form.CaptureFinished += (_, result) =>
+		{
+			if (result.Status == CaptureResultStatus.Cancelled)
+			{
+				contentOk = ContentMatches(form, page, Height + 6 * 24, pageTop: 0);
+			}
+		};
+		for (int index = 0; index < 3; index++)
+		{
+			form.QueueWheelForTest(240);
+		}
+		form.FinishCapture();
+		Pump(form);
+		int expectedRows = Height + 6 * 24;
+		bool pass = target.Posted == 6
+			&& form.SegmentsForTest == 7
+			&& form.RowsForTest == expectedRows
+			&& form.CursorForTest == 144
+			&& !form.IncompleteForTest
+			&& !form.GapDetectedForTest
+			&& contentOk;
+		return (pass, $"立即完成后仍补齐 {form.RowsForTest}/{expectedRows} 行，内容一致={contentOk}");
 	}
 
 	private static (bool Pass, string Detail) IgnoredWheel()

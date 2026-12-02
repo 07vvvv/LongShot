@@ -18,8 +18,8 @@
 
 前往本仓库的 **Releases** 页面，下载最新的：
 
-- `LongShot-v1.3.9-win-x64.zip`
-- `LongShot-v1.3.9-win-x64.zip.sha256`
+- `LongShot-v1.4.0-win-x64.zip`
+- `LongShot-v1.4.0-win-x64.zip.sha256`
 
 解压后双击 `LongShot.exe`，不需要安装 .NET。首次运行默认启用 `Ctrl+Alt+L`。
 
@@ -55,7 +55,7 @@
 | **原子导出** | 先在目标目录写临时文件，完整编码后再原子改名；失败不会留下半个最终图片。 |
 | **简洁设置** | “通用 / 高级”两页、按需构建，接近 Apple 的克制风格；最小窗口尺寸下两页均不裁切、不出滚动条。 |
 | **可靠快捷键** | 重复应用当前组合不会误报占用；清除热键会同时删除主配置和 `.bak` 备份。 |
-| **后台自检** | 默认回归不显示窗口、不读取屏幕、不移动指针、不注入系统输入；配置与日志写入独立临时目录。 |
+| **后台自检** | 默认回归不显示窗口、不读取屏幕、不移动指针、不注入系统输入；配置、日志与测试输出写入独立临时目录，每个用例都有超时上限。 |
 
 ## 长图保存在哪里
 
@@ -101,7 +101,15 @@ scripts\publish.cmd
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\background-regression.ps1
 ```
 
-覆盖拼接、压力矩阵、数据与导出、无界面长截图、UI 冒烟、启动耗时和离屏 UI 截图。`--headlesscapturetest` 不创建窗口、不读取屏幕、不移动指针，成功用例逐像素比对；当前为无界面捕获 `9/9`、数据与导出 `14/14`。后台回归前后，用户真实设置、热键配置和日志文件保持不变。
+覆盖拼接、压力矩阵、数据与导出、无界面长截图、UI 冒烟、启动耗时和离屏 UI 截图。`--headlesscapturetest` 不创建窗口、不读取屏幕、不移动指针，成功用例逐像素比对，并覆盖“快速滚动后立即完成”；当前为无界面捕获 `10/10`、数据与导出 `14/14`。后台回归前后，用户真实设置、热键配置、日志和图片目录保持不变。
+
+发布前运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release-audit.ps1
+```
+
+它会重新构建并跑完整回归，同时核对版本字段、上一版回退文件、桌面/发布 EXE、ZIP 内 EXE、SHA-256 和残留进程。
 
 会显示窗口、读取屏幕或注入系统输入的测试默认直接 `SKIP`。仅在明确需要人工观察时设置：
 
@@ -115,7 +123,7 @@ LongShot.exe --overlaytest
 仓库自带发布脚本：
 
 ```text
-upload-to-github.cmd 07vvvv/LongShot v1.3.9
+upload-to-github.cmd 07vvvv/LongShot v1.4.0
 ```
 
 脚本会构建 → 生成仅含 EXE 的 ZIP 与 SHA-256 → 提交源码 → 推送 → 创建或更新 Release。`bin`、`obj`、`dist`、ZIP 和日志均由 `.gitignore` 排除。

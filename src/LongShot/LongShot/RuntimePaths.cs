@@ -19,6 +19,7 @@ internal static class RuntimePaths
 
 	private static string Resolve(string environmentVariable, string fallback)
 	{
+#if DEBUG
 		string? value = Environment.GetEnvironmentVariable(environmentVariable);
 		if (string.IsNullOrWhiteSpace(value))
 		{
@@ -32,5 +33,9 @@ internal static class RuntimePaths
 		{
 			return value.Trim();
 		}
+#else
+		_ = environmentVariable;
+		return fallback;
+#endif
 	}
 }

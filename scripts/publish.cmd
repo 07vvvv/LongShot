@@ -1,7 +1,7 @@
 @echo off
 setlocal
 set ROOT=%~dp0..
-set VERSION=1.3.9
+set VERSION=1.4.0
 set DIST=%ROOT%\dist\LongShot-%VERSION%
 set OUT=%DIST%\win-x64
 
@@ -32,15 +32,13 @@ copy /Y "%ROOT%\CHANGELOG.md" "%OUT%\CHANGELOG.md" >nul
 if exist "%ROOT%\ROLLBACK.md" copy /Y "%ROOT%\ROLLBACK.md" "%OUT%\ROLLBACK.md" >nul
 copy /Y "%ROOT%\SIGNING.md" "%OUT%\SIGNING.md" >nul
 
-tar.exe -a -c -f "%DIST%\LongShot-%VERSION%-win-x64.zip" -C "%DIST%" "win-x64"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\package-release.ps1" -Version "%VERSION%"
 if errorlevel 1 exit /b 1
-
-certutil -hashfile "%OUT%\LongShot.exe" SHA256 > "%DIST%\LongShot.exe.sha256.txt"
-certutil -hashfile "%DIST%\LongShot-%VERSION%-win-x64.zip" SHA256 > "%DIST%\LongShot-%VERSION%-win-x64.zip.sha256.txt"
 
 echo.
 echo Published:
 echo   %OUT%\LongShot.exe
-echo   %DIST%\LongShot-%VERSION%-win-x64.zip
+echo   %DIST%\LongShot-v%VERSION%-win-x64.zip
+echo   %DIST%\LongShot-v%VERSION%-win-x64.zip.sha256
 echo.
 echo The package is unsigned. See SIGNING.md before public distribution.

@@ -1042,7 +1042,7 @@ public sealed class SettingsForm : HotkeyHostForm
 
 	private void UpdateTrayState()
 	{
-		if (!_trayReady)
+		if (!_trayReady || IsDisposed || Disposing || _trayMenu.IsDisposed)
 		{
 			return;
 		}
@@ -1105,7 +1105,7 @@ public sealed class SettingsForm : HotkeyHostForm
 
 	private void ShowSettingsFromTray()
 	{
-		if (IsDisposed)
+		if (IsDisposed || Disposing)
 		{
 			return;
 		}
@@ -1314,6 +1314,7 @@ public sealed class SettingsForm : HotkeyHostForm
 		_cancelPendingHotkeyCommit = true;
 		_confirmTimer.Stop();
 		_confirm?.TrySetResult(result: false);
+		_trayReady = false;
 		_trayIcon.Visible = false;
 		_trayIcon.Dispose();
 		_trayMenu.Dispose();
@@ -1325,6 +1326,20 @@ public sealed class SettingsForm : HotkeyHostForm
 
 	private void OnKeyDownCapture(object? sender, KeyEventArgs e)
 	{
+		if (e.KeyCode == Keys.Tab)
+		{
+			e.SuppressKeyPress = true;
+			e.Handled = true;
+			SelectNextControl(_txtKey, forward: !e.Shift, tabStopOnly: true, nested: true, wrap: true);
+			return;
+		}
+		if (e.KeyCode == Keys.Escape)
+		{
+			e.SuppressKeyPress = true;
+			e.Handled = true;
+			_btnApply.Focus();
+			return;
+		}
 		if (HotkeyRules.IsModifierKey(e.KeyCode))
 		{
 			e.SuppressKeyPress = true;
@@ -1458,7 +1473,7 @@ public sealed class SettingsForm : HotkeyHostForm
 				details += " · " + result.Message;
 			}
 			SetStatus(details + "。", result.Message == null && !result.LimitReached ? StatusKind.Ok : StatusKind.Warn);
-			if (_settings.ShowTrayNotifications)
+			if (_settings.ShowTrayNotifications && _trayReady && !IsDisposed && !Disposing)
 			{
 				_trayIcon.ShowBalloonTip(2200, "LongShot 截图完成", details, result.Message == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
 			}
@@ -1470,7 +1485,7 @@ public sealed class SettingsForm : HotkeyHostForm
 		else
 		{
 			SetStatus(result.Message ?? "截图失败。", StatusKind.Error);
-			if (_settings.ShowTrayNotifications)
+			if (_settings.ShowTrayNotifications && _trayReady && !IsDisposed && !Disposing)
 			{
 				_trayIcon.ShowBalloonTip(3000, "LongShot 截图失败", result.Message ?? "未知错误", ToolTipIcon.Error);
 			}
@@ -1548,6 +1563,8 @@ public sealed class SettingsForm : HotkeyHostForm
 		}
 		catch (Exception ex)
 		{
+			_cancelPendingHotkeyCommit = true;
+			Hotkeys?.RollbackPending();
 			if (!IsDisposed && !Disposing)
 			{
 				SetStatus("保存热键失败：" + ex.Message, StatusKind.Error);
@@ -1657,7 +1674,7 @@ public sealed class SettingsForm : HotkeyHostForm
 	private void SetStatus(string text, StatusKind kind)
 	{
 		StartLog.Write($"[{kind}] {text}");
-		if (IsDisposed)
+		if (IsDisposed || Disposing)
 		{
 			return;
 		}

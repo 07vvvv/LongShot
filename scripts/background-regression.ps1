@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $exe = Join-Path $root "src\LongShot\bin\Debug\net10.0-windows10.0.19041.0\LongShot.exe"
-if (-not (Test-Path -LiteralPath $exe)) {
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "Debug build not found. Run: dotnet build src\LongShot\LongShot.csproj -c Debug"
 }
 
@@ -16,33 +16,92 @@ $modes = @(
     "--startuptest",
     "--uishot"
 )
+$timeoutSeconds = 180
+
+function Get-DirectorySnapshot([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        return "MISSING"
+    }
+    $entries = @()
+    foreach ($file in Get-ChildItem -LiteralPath $Path -File -Force | Sort-Object Name) {
+        $entries += [pscustomobject][ordered]@{
+            Name = $file.Name
+            Length = $file.Length
+            LastWriteTimeUtc = $file.LastWriteTimeUtc.ToString("o")
+            Sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        }
+    }
+    return ([ordered]@{
+        Exists = $true
+        Files = $entries
+    } | ConvertTo-Json -Depth 4 -Compress)
+}
+
+$userPaths = [ordered]@{
+    Settings = Join-Path $env:APPDATA "LongShot"
+    Logs = Join-Path $env:LOCALAPPDATA "LongShot"
+    Captures = Join-Path $env:USERPROFILE "Pictures\LongShot"
+}
+$userStateBefore = [ordered]@{}
+foreach ($entry in $userPaths.GetEnumerator()) {
+    $userStateBefore[$entry.Key] = Get-DirectorySnapshot $entry.Value
+}
 
 $previousVisualOptIn = $env:LONGSHOT_ALLOW_VISUAL_TESTS
 $previousConfigDir = $env:LONGSHOT_CONFIG_DIR
 $previousLogDir = $env:LONGSHOT_LOG_DIR
+$previousOutputDir = $env:LONGSHOT_TEST_OUTPUT_DIR
 $testRoot = Join-Path $env:TEMP ("LongShot-background-tests-" + [Guid]::NewGuid().ToString("N"))
 $testConfig = Join-Path $testRoot "config"
 $testLog = Join-Path $testRoot "log"
-$tempFiles = New-Object System.Collections.Generic.List[string]
+$testOutput = Join-Path $testRoot "output"
 $failed = New-Object System.Collections.Generic.List[string]
+
 try {
     $env:LONGSHOT_ALLOW_VISUAL_TESTS = $null
     New-Item -ItemType Directory -Path $testConfig -Force | Out-Null
     New-Item -ItemType Directory -Path $testLog -Force | Out-Null
+    New-Item -ItemType Directory -Path $testOutput -Force | Out-Null
     $env:LONGSHOT_CONFIG_DIR = $testConfig
     $env:LONGSHOT_LOG_DIR = $testLog
+    $env:LONGSHOT_TEST_OUTPUT_DIR = $testOutput
+
     foreach ($mode in $modes) {
-        $outputFile = [IO.Path]::GetTempFileName()
-        $errorFile = [IO.Path]::GetTempFileName()
-        $tempFiles.Add($outputFile)
-        $tempFiles.Add($errorFile)
-        $process = Start-Process -FilePath $exe -ArgumentList $mode -WindowStyle Hidden -PassThru -Wait `
-            -RedirectStandardOutput $outputFile -RedirectStandardError $errorFile
-        $message = [IO.File]::ReadAllText($outputFile, [Text.Encoding]::UTF8)
-        $errorText = [IO.File]::ReadAllText($errorFile, [Text.Encoding]::UTF8)
-        if ($process.ExitCode -ne 0) {
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $exe
+        $startInfo.Arguments = $mode
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $startInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+        $process = New-Object System.Diagnostics.Process
+        $process.StartInfo = $startInfo
+        $null = $process.Start()
+        $outputTask = $process.StandardOutput.ReadToEndAsync()
+        $errorTask = $process.StandardError.ReadToEndAsync()
+        $finished = $process.WaitForExit($timeoutSeconds * 1000)
+        if (-not $finished) {
+            try {
+                $process.Kill()
+            }
+            catch {
+            }
+            $null = $process.WaitForExit(10000)
+            $failed.Add("$mode (timeout)")
+            Write-Output "FAIL $mode (timeout after $timeoutSeconds s)"
+            $process.Dispose()
+            continue
+        }
+
+        $message = $outputTask.Result
+        $errorText = $errorTask.Result
+        $exitCode = $process.ExitCode
+        $process.Dispose()
+        if ($exitCode -ne 0) {
             $failed.Add($mode)
-            Write-Output "FAIL $mode (exit $($process.ExitCode))"
+            Write-Output "FAIL $mode (exit $exitCode)"
             if ($message) {
                 Write-Output $message
             }
@@ -55,22 +114,39 @@ try {
         }
     }
 }
+catch {
+    $failed.Add("Regression runner exception")
+    Write-Output "FAIL regression runner exception: $($_.Exception.GetType().Name) $($_.Exception.Message)"
+}
 finally {
     $env:LONGSHOT_ALLOW_VISUAL_TESTS = $previousVisualOptIn
     $env:LONGSHOT_CONFIG_DIR = $previousConfigDir
     $env:LONGSHOT_LOG_DIR = $previousLogDir
-    foreach ($file in $tempFiles) {
-        if (Test-Path -LiteralPath $file) {
-            Remove-Item -LiteralPath $file -Force
+    $env:LONGSHOT_TEST_OUTPUT_DIR = $previousOutputDir
+    if (Test-Path -LiteralPath $testRoot) {
+        try {
+            $resolvedTestRoot = (Resolve-Path -LiteralPath $testRoot).Path
+            $resolvedTemp = (Resolve-Path -LiteralPath $env:TEMP).Path
+            if (-not $resolvedTestRoot.StartsWith($resolvedTemp, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing to remove test directory outside TEMP: $resolvedTestRoot"
+            }
+            Remove-Item -LiteralPath $resolvedTestRoot -Recurse -Force
+        }
+        catch {
+            $failed.Add("Unable to clean test directory")
+            Write-Output "FAIL unable to clean test directory: $($_.Exception.Message)"
         }
     }
-    if (Test-Path -LiteralPath $testRoot) {
-        $resolvedTestRoot = (Resolve-Path -LiteralPath $testRoot).Path
-        $resolvedTemp = (Resolve-Path -LiteralPath $env:TEMP).Path
-        if (-not $resolvedTestRoot.StartsWith($resolvedTemp, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Refusing to remove test directory outside TEMP: $resolvedTestRoot"
-        }
-        Remove-Item -LiteralPath $resolvedTestRoot -Recurse -Force
+}
+
+foreach ($entry in $userPaths.GetEnumerator()) {
+    $after = Get-DirectorySnapshot $entry.Value
+    if ($after -ne $userStateBefore[$entry.Key]) {
+        $failed.Add("User state changed: $($entry.Key)")
+        Write-Output "FAIL user state changed: $($entry.Value)"
+    }
+    else {
+        Write-Output "PASS user state unchanged: $($entry.Value)"
     }
 }
 
@@ -78,5 +154,7 @@ if ($failed.Count -gt 0) {
     Write-Output "FAILED: $($failed -join ', ')"
     exit 1
 }
+
 Write-Output "PASS: all background regression checks completed."
 Write-Output "No window, pointer, screen-read, or system-input test was run."
+exit 0

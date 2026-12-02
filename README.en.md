@@ -18,8 +18,8 @@
 
 Open the repository's **Releases** page and download:
 
-- `LongShot-v1.3.9-win-x64.zip`
-- `LongShot-v1.3.9-win-x64.zip.sha256`
+- `LongShot-v1.4.0-win-x64.zip`
+- `LongShot-v1.4.0-win-x64.zip.sha256`
 
 Unzip and run `LongShot.exe`. No .NET runtime is required. The first launch enables `Ctrl+Alt+L` by default.
 
@@ -55,7 +55,7 @@ Even if the hotkey is unset or taken by another app, captures can still be start
 | **Atomic output** | The image is encoded to a temporary file and atomically renamed only after it is complete. A failure cannot leave a half-written final image. |
 | **Compact UI** | Two settings pages, “General / Advanced”, with controls built on demand and an intentionally restrained Apple-like layout. At the minimum window size, neither page clips or shows scrollbars. |
 | **Reliable hotkeys** | Reapplying the current hotkey no longer reports a false conflict. Clearing a hotkey removes both the main configuration and its `.bak` backup. |
-| **Background tests** | The default regression suite does not show windows, read the screen, move the pointer, or inject system input; configuration and logs are isolated in temporary directories. |
+| **Background tests** | The default regression suite does not show windows, read the screen, move the pointer, or inject system input; configuration, logs, and test output are isolated in temporary directories, and every case has a timeout. |
 
 ## Where captures are saved
 
@@ -101,7 +101,15 @@ Run the background-only regression suite:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\background-regression.ps1
 ```
 
-It covers stitching, the stress matrix, data/export, headless capture, UI smoke tests, startup timing, and offscreen UI screenshots. `--headlesscapturetest` creates no windows, reads no screen pixels, moves no pointer, and compares successful output pixel by pixel; the current suites pass `9/9` headless captures and `14/14` data/export checks. Real user settings, hotkeys, and log files remain unchanged before and after the suite.
+It covers stitching, the stress matrix, data/export, headless capture, UI smoke tests, startup timing, and offscreen UI screenshots. `--headlesscapturetest` creates no windows, reads no screen pixels, moves no pointer, and compares successful output pixel by pixel, including a “finish immediately after a fast burst” case; the current suites pass `10/10` headless captures and `14/14` data/export checks. Real user settings, hotkeys, logs, and image output remain unchanged before and after the suite.
+
+Run the release gate before publishing:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release-audit.ps1
+```
+
+It rebuilds both configurations, reruns the full regression suite, and verifies version fields, the previous rollback EXE, desktop and published EXEs, the EXE inside the ZIP, SHA-256 files, and lingering processes.
 
 Tests that show windows, read the screen, or inject system input are skipped by default. Enable them only for explicit manual inspection:
 
@@ -115,7 +123,7 @@ LongShot.exe --overlaytest
 The repository includes a release helper:
 
 ```text
-upload-to-github.cmd 07vvvv/LongShot v1.3.9
+upload-to-github.cmd 07vvvv/LongShot v1.4.0
 ```
 
 It builds, creates a ZIP containing only the EXE plus a SHA-256 file, commits source, pushes, and creates or updates the Release. `bin`, `obj`, `dist`, ZIP files, and logs are excluded by `.gitignore`.
