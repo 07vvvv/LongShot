@@ -104,8 +104,12 @@ try {
         throw "GitHub CLI not found. Push completed; upload assets manually."
     }
 
-    gh release view $Tag --repo $Repo *> $null
-    if ($LASTEXITCODE -eq 0) {
+    $oldErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    gh release view $Tag --repo $Repo 2>$null | Out-Null
+    $releaseExists = $LASTEXITCODE -eq 0
+    $ErrorActionPreference = $oldErrorAction
+    if ($releaseExists) {
         Write-Host "==> Updating existing release $Tag" -ForegroundColor Cyan
         gh release upload $Tag $zip $sha --repo $Repo --clobber
     }
