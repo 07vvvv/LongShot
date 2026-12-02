@@ -297,7 +297,7 @@ public sealed class RegionSelectorForm : Form
 		_capturing = false;
 		_timer.Stop();
 		UninstallMouseHook();
-		_hud?.Close();
+		CloseHud();
 		_hud = null;
 		_accumulator.Reset();
 		_previous = null;
@@ -435,27 +435,41 @@ public sealed class RegionSelectorForm : Form
 		}
 		_capturing = true;
 		_wheelTargetReady = false;
-#if DEBUG
-		if (HeadlessForTest)
+		try
 		{
-			Rectangle headlessSelection = SelectionOnScreen();
-			_wheelTargetPoint = new Point(
-				headlessSelection.Left + headlessSelection.Width / 2,
-				headlessSelection.Top + headlessSelection.Height / 2);
-			_wheelTargetReady = true;
-			GrabOnce();
-			return;
-		}
+#if DEBUG
+			if (HeadlessForTest)
+			{
+				Rectangle headlessSelection = SelectionOnScreen();
+				_wheelTargetPoint = new Point(
+					headlessSelection.Left + headlessSelection.Width / 2,
+					headlessSelection.Top + headlessSelection.Height / 2);
+				_wheelTargetReady = true;
+				GrabOnce();
+				return;
+			}
 #endif
-		RememberWheelTarget();
-		Cursor = Cursors.Default;
-		Opacity = 0.0;
-		CaptureNative.MakeClickThrough(Handle);
-		ShowHud();
-		InstallMouseHook();
-		GrabOnce();
-		SetTimerInterval(_settings.AdaptiveCapture ? ActiveCaptureIntervalMs + 30 : _settings.CompatibilityIntervalMs);
-		_timer.Start();
+			RememberWheelTarget();
+			Cursor = Cursors.Default;
+			Opacity = 0.0;
+			CaptureNative.MakeClickThrough(Handle);
+			ShowHud();
+			InstallMouseHook();
+			GrabOnce();
+			SetTimerInterval(_settings.AdaptiveCapture ? ActiveCaptureIntervalMs + 30 : _settings.CompatibilityIntervalMs);
+			_timer.Start();
+		}
+		catch (Exception ex)
+		{
+			StartLog.Write("无法开始长截图：" + ex);
+			ResetWheelQueueState();
+			UninstallMouseHook();
+			_timer.Stop();
+			_capturing = false;
+			CloseHud();
+			Complete(CaptureResult.Failed("无法开始长截图：" + ex.Message));
+			Close();
+		}
 	}
 
 	private Rectangle SelectionOnScreen()
@@ -468,7 +482,7 @@ public sealed class RegionSelectorForm : Form
 		_mouseHook = CaptureNative.SetWindowsHookEx(14, _mouseProc, IntPtr.Zero, 0u);
 		if (_mouseHook == IntPtr.Zero)
 		{
-			_hud?.SetTitle("鼠标钩子启用失败，请按回车完成或 Esc 取消");
+			throw new InvalidOperationException("无法启用全局鼠标钩子，无法保证快速滚动时的内容完整性；本次未保存。");
 		}
 	}
 
@@ -849,13 +863,32 @@ public sealed class RegionSelectorForm : Form
 
 	private void ShowHud()
 	{
-		_hud?.Close();
+		CloseHud();
 		(int X, int Y) tuple = PlaceHud();
 		_hud = new CaptureHud(FinishCapture, CancelCapture, _settings.ExcludeHudFromCapture);
 		_hud.SetBounds(tuple.X, tuple.Y, CaptureHud.HudWidth, CaptureHud.HudHeight);
 		_hud.Show();
-		Rectangle rect = new Rectangle(tuple.X - Bounds.Left, tuple.Y - Bounds.Top, CaptureHud.HudWidth, CaptureHud.HudHeight);
-		_hudOverlapsSelection = _selection.IntersectsWith(rect);
+		int maxLeft = Math.Max(Bounds.Left + 8, Bounds.Right - _hud.Width - 8);
+		int maxTop = Math.Max(Bounds.Top + 8, Bounds.Bottom - _hud.Height - 8);
+		_hud.Location = new Point(
+			Math.Clamp(_hud.Left, Bounds.Left + 8, maxLeft),
+			Math.Clamp(_hud.Top, Bounds.Top + 8, maxTop));
+		_hudOverlapsSelection = SelectionOnScreen().IntersectsWith(_hud.Bounds);
+	}
+
+	private void CloseHud()
+	{
+		CaptureHud? hud = _hud;
+		_hud = null;
+		if (hud == null)
+		{
+			return;
+		}
+		hud.CloseFromOwner();
+		if (!hud.IsDisposed && !hud.Disposing)
+		{
+			hud.Dispose();
+		}
 	}
 
 	private (int X, int Y) PlaceHud()
@@ -1732,7 +1765,7 @@ public sealed class RegionSelectorForm : Form
 		UninstallMouseHook();
 		_timer.Stop();
 		_timer.Dispose();
-		_hud?.Close();
+		CloseHud();
 		if (!_resultRaised)
 		{
 			if (_incompleteMessage != null || _accumulator.GapDetected || _accumulator.LimitReached)

@@ -25,6 +25,8 @@ public sealed class CaptureHud : Form
 
 	private readonly bool _excludeFromCapture;
 
+	private bool _allowClose;
+
 	protected override bool ShowWithoutActivation => true;
 
 	public bool CaptureExcluded { get; private set; }
@@ -94,6 +96,31 @@ public sealed class CaptureHud : Form
 	{
 		base.OnShown(e);
 		CaptureNative.ForceTopmost(Handle);
+	}
+
+	internal void CloseFromOwner()
+	{
+		if (IsDisposed || Disposing)
+		{
+			return;
+		}
+		_allowClose = true;
+		Close();
+	}
+
+	internal static bool ShouldBlockUserClose(CloseReason reason, bool allowClose)
+	{
+		return reason == CloseReason.UserClosing && !allowClose;
+	}
+
+	protected override void OnFormClosing(FormClosingEventArgs e)
+	{
+		if (ShouldBlockUserClose(e.CloseReason, _allowClose))
+		{
+			e.Cancel = true;
+			return;
+		}
+		base.OnFormClosing(e);
 	}
 
 	private static Button CreateButton(string text, Point location, Size size, Action action, bool primary)

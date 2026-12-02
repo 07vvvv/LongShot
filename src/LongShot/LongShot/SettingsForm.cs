@@ -1383,19 +1383,46 @@ public sealed class SettingsForm : HotkeyHostForm
 		RegionSelectorForm? capture = _capture;
 		if (capture != null && !capture.IsDisposed)
 		{
-			capture.FinishCapture();
+			try
+			{
+				capture.FinishCapture();
+			}
+			catch (Exception ex)
+			{
+				SetStatus("无法结束当前截图：" + ex.Message, StatusKind.Error);
+				StartLog.Write("结束当前截图失败：" + ex);
+			}
 			return;
 		}
-		RegionSelectorForm selector = new RegionSelectorForm(_settings.Clone());
-		selector.CaptureFinished += OnCaptureFinished;
-		selector.FormClosed += (object? _, FormClosedEventArgs _) =>
+		RegionSelectorForm? selector = null;
+		try
 		{
-			_capture = null;
+			selector = new RegionSelectorForm(_settings.Clone());
+			selector.CaptureFinished += OnCaptureFinished;
+			selector.FormClosed += (object? _, FormClosedEventArgs _) =>
+			{
+				_capture = null;
+				UpdateTrayState();
+			};
+			_capture = selector;
+			selector.Show();
+			SetStatus("选区中 · 单击左键结束", StatusKind.Ok);
+		}
+		catch (Exception ex)
+		{
+			StartLog.Write("开始截图失败：" + ex);
+			if (selector != null)
+			{
+				selector.CaptureFinished -= OnCaptureFinished;
+				selector.Dispose();
+			}
+			if (ReferenceEquals(_capture, selector))
+			{
+				_capture = null;
+			}
+			SetStatus("无法开始截图：" + ex.Message, StatusKind.Error);
 			UpdateTrayState();
-		};
-		_capture = selector;
-		selector.Show();
-		SetStatus("选区中 · 单击左键结束", StatusKind.Ok);
+		}
 	}
 
 	private void OnCaptureFinished(object? sender, CaptureResult result)

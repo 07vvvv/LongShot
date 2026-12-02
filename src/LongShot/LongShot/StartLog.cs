@@ -23,10 +23,15 @@ internal static class StartLog
 	private static string PickFolder()
 	{
 		List<string> list = new List<string>(4);
+		list.Add(RuntimePaths.LogFolder);
 		string folderPath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
 		if (!string.IsNullOrEmpty(folderPath))
 		{
-			list.Add(Path.Combine(folderPath, "LongShot"));
+			string localFolder = Path.Combine(folderPath, "LongShot");
+			if (!string.Equals(localFolder, RuntimePaths.LogFolder, StringComparison.OrdinalIgnoreCase))
+			{
+				list.Add(localFolder);
+			}
 		}
 		string folderPath2 = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
 		if (!string.IsNullOrEmpty(folderPath2))

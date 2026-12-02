@@ -18,10 +18,19 @@ $modes = @(
 )
 
 $previousVisualOptIn = $env:LONGSHOT_ALLOW_VISUAL_TESTS
+$previousConfigDir = $env:LONGSHOT_CONFIG_DIR
+$previousLogDir = $env:LONGSHOT_LOG_DIR
+$testRoot = Join-Path $env:TEMP ("LongShot-background-tests-" + [Guid]::NewGuid().ToString("N"))
+$testConfig = Join-Path $testRoot "config"
+$testLog = Join-Path $testRoot "log"
 $tempFiles = New-Object System.Collections.Generic.List[string]
 $failed = New-Object System.Collections.Generic.List[string]
 try {
     $env:LONGSHOT_ALLOW_VISUAL_TESTS = $null
+    New-Item -ItemType Directory -Path $testConfig -Force | Out-Null
+    New-Item -ItemType Directory -Path $testLog -Force | Out-Null
+    $env:LONGSHOT_CONFIG_DIR = $testConfig
+    $env:LONGSHOT_LOG_DIR = $testLog
     foreach ($mode in $modes) {
         $outputFile = [IO.Path]::GetTempFileName()
         $errorFile = [IO.Path]::GetTempFileName()
@@ -48,10 +57,20 @@ try {
 }
 finally {
     $env:LONGSHOT_ALLOW_VISUAL_TESTS = $previousVisualOptIn
+    $env:LONGSHOT_CONFIG_DIR = $previousConfigDir
+    $env:LONGSHOT_LOG_DIR = $previousLogDir
     foreach ($file in $tempFiles) {
         if (Test-Path -LiteralPath $file) {
             Remove-Item -LiteralPath $file -Force
         }
+    }
+    if (Test-Path -LiteralPath $testRoot) {
+        $resolvedTestRoot = (Resolve-Path -LiteralPath $testRoot).Path
+        $resolvedTemp = (Resolve-Path -LiteralPath $env:TEMP).Path
+        if (-not $resolvedTestRoot.StartsWith($resolvedTemp, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to remove test directory outside TEMP: $resolvedTestRoot"
+        }
+        Remove-Item -LiteralPath $resolvedTestRoot -Recurse -Force
     }
 }
 

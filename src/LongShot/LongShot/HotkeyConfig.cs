@@ -12,7 +12,7 @@ public sealed record HotkeyConfig(HotkeyModifiers Modifiers, Keys Key)
 
 	public static string? SavedTo { get; private set; }
 
-	private static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LongShot");
+	private static string Folder => RuntimePaths.ConfigFolder;
 
 	internal static string LegacyPath => Path.Combine(AppContext.BaseDirectory, "hotkey.json");
 

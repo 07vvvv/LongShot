@@ -19,7 +19,7 @@ public sealed class AppSettings
 
 	public static string FilePath => Path.Combine(Folder, "settings.json");
 
-	public static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LongShot");
+	public static string Folder => RuntimePaths.ConfigFolder;
 
 	public int SchemaVersion { get; set; } = CurrentSchemaVersion;
 

@@ -107,6 +107,16 @@ internal static class DataTestRunner
 			}
 
 			total++;
+			bool hudCloseGuard = CaptureHud.ShouldBlockUserClose(CloseReason.UserClosing, allowClose: false)
+				&& !CaptureHud.ShouldBlockUserClose(CloseReason.UserClosing, allowClose: true)
+				&& !CaptureHud.ShouldBlockUserClose(CloseReason.ApplicationExitCall, allowClose: false);
+			Report("用户不能意外关闭抓取浮层", hudCloseGuard);
+			if (hudCloseGuard)
+			{
+				passed++;
+			}
+
+			total++;
 			bool tempClean = Directory.GetFiles(folder, "*.tmp").Length == 0;
 			Report("原子导出无临时文件残留", tempClean);
 			if (tempClean)
