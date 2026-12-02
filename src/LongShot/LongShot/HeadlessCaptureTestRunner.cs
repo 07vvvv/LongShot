@@ -1,0 +1,366 @@
+using System;
+using System.Drawing;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace LongShot;
+
+internal static class HeadlessCaptureTestRunner
+{
+	private const int Width = 96;
+
+	private const int Height = 240;
+
+	private const int PageHeight = 2000;
+
+	private const int PassMark = 120;
+
+	public static void Run()
+	{
+		ProbeRunner.UseUtf8Console();
+		Console.WriteLine("=== 无界面长截图自检（不显示窗口 / 不移动光标 / 不读取屏幕）===");
+		int passed = 0;
+		int failed = 0;
+		RunCase("快速滚动", FastBurst, ref passed, ref failed);
+		RunCase("快速滚动 + 延迟绘制", DeferredPaint, ref passed, ref failed);
+		RunCase("目标忽略滚轮", IgnoredWheel, ref passed, ref failed);
+		RunCase("滚轮投递失败", DeliveryFailure, ref passed, ref failed);
+		RunCase("尺寸上限失败闭合", RowLimitFailsClosed, ref passed, ref failed);
+		Console.WriteLine($"\n结果：{passed} PASS，{failed} FAIL");
+		Environment.ExitCode = failed == 0 ? 0 : 1;
+	}
+
+	private static void RunCase(string name, Func<(bool Pass, string Detail)> test, ref int passed, ref int failed)
+	{
+		try
+		{
+			var result = test();
+			if (result.Pass)
+			{
+				passed++;
+				Console.WriteLine($"  PASS：{name}（{result.Detail}）");
+			}
+			else
+			{
+				failed++;
+				Console.WriteLine($"  FAIL：{name}（{result.Detail}）");
+			}
+		}
+		catch (Exception ex)
+		{
+			failed++;
+			Console.WriteLine($"  FAIL：{name}（{ex.GetType().Name}：{ex.Message}）");
+		}
+	}
+
+	private static (bool Pass, string Detail) FastBurst()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 3601);
+		ImmediateScrollTarget target = new ImmediateScrollTarget(page, rowsPerWheelStep: 24);
+		using RegionSelectorForm form = CreateHeadlessForm(target.Read, target.Post);
+		for (int index = 0; index < 3; index++)
+		{
+			form.QueueWheelForTest(240);
+		}
+		Pump(form);
+		int expectedRows = Height + 6 * 24;
+		bool contentOk = ContentMatches(form, page, expectedRows, pageTop: 0);
+		bool backgroundOnly = !form.IsHandleCreated && !form.Visible && !form.HudVisible && !form.HookInstalled;
+		bool pass = target.Posted == 6
+			&& form.SegmentsForTest == 7
+			&& form.RowsForTest == expectedRows
+			&& form.CursorForTest == 144
+			&& !form.IncompleteForTest
+			&& !form.GapDetectedForTest
+			&& contentOk
+			&& backgroundOnly;
+		return (pass, $"投递 {target.Posted} 格，{form.SegmentsForTest} 段，{form.RowsForTest} 行，内容一致={contentOk}，后台隔离={backgroundOnly}");
+	}
+
+	private static (bool Pass, string Detail) DeferredPaint()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 6301);
+		DeferredScrollTarget target = new DeferredScrollTarget(page, rowsPerWheelStep: 22, paintRowsPerRead: 11);
+		using RegionSelectorForm form = CreateHeadlessForm(target.Read, target.Post);
+		for (int index = 0; index < 8; index++)
+		{
+			form.QueueWheelForTest(PassMark);
+		}
+		Pump(form);
+		int expectedRows = Height + target.TargetOffset;
+		bool contentOk = ContentMatches(form, page, expectedRows, pageTop: 0);
+		bool pass = target.Posted == 8
+			&& target.TargetOffset == 176
+			&& form.RowsForTest == expectedRows
+			&& form.CursorForTest == 176
+			&& !form.IncompleteForTest
+			&& !form.GapDetectedForTest
+			&& contentOk;
+		return (pass, $"延迟绘制后补齐 {form.RowsForTest}/{expectedRows} 行，光标 {form.CursorForTest}，内容一致={contentOk}");
+	}
+
+	private static (bool Pass, string Detail) IgnoredWheel()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 9101);
+		int posted = 0;
+		using RegionSelectorForm form = CreateHeadlessForm(
+			() => page.Slice(0, Height),
+			(_, _) =>
+			{
+				posted++;
+				return true;
+			});
+		for (int index = 0; index < 3; index++)
+		{
+			form.QueueWheelForTest(PassMark);
+		}
+		Pump(form);
+		string message = form.IncompleteMessageForTest ?? string.Empty;
+		bool pass = posted == 3
+			&& !form.IsCapturing
+			&& form.RowsForTest == Height
+			&& form.IncompleteForTest
+			&& message.Contains("没有响应滚轮", StringComparison.Ordinal);
+		return (pass, $"投递 {posted} 格，未保存，提示=“{message}”");
+	}
+
+	private static (bool Pass, string Detail) DeliveryFailure()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 11701);
+		int attempted = 0;
+		using RegionSelectorForm form = CreateHeadlessForm(
+			() => page.Slice(0, Height),
+			(_, _) =>
+			{
+				attempted++;
+				return false;
+			});
+		form.QueueWheelForTest(PassMark);
+		Pump(form);
+		string message = form.IncompleteMessageForTest ?? string.Empty;
+		bool pass = attempted == 1
+			&& !form.IsCapturing
+			&& form.RowsForTest == Height
+			&& form.IncompleteForTest
+			&& message.Contains("无法向目标窗口发送滚动", StringComparison.Ordinal);
+		return (pass, $"尝试 {attempted} 次，未继续抓帧，提示=“{message}”");
+	}
+
+	private static (bool Pass, string Detail) RowLimitFailsClosed()
+	{
+		const int width = 1000;
+		const int height = 600;
+		const int maxPixels = 1000000;
+		SyntheticPage page = new SyntheticPage(width, 1600, seed: 14101);
+		ImmediateScrollTarget target = new ImmediateScrollTarget(page, rowsPerWheelStep: 40, frameHeight: height);
+		using RegionSelectorForm form = CreateHeadlessForm(target.Read, target.Post, width, height, maxPixels);
+		form.SuppressOutputForTest = true;
+		CaptureResult? result = null;
+		form.CaptureFinished += (_, captureResult) => result = captureResult;
+		for (int index = 0; index < 20; index++)
+		{
+			form.QueueWheelForTest(PassMark);
+		}
+		Pump(form, endHeadless: false);
+		string message = form.IncompleteMessageForTest ?? string.Empty;
+		form.FinishCapture();
+		bool pass = target.Posted == 11
+			&& form.LimitReachedForTest
+			&& form.RowsForTest == 1000
+			&& form.IncompleteForTest
+			&& message.Contains("尺寸上限", StringComparison.Ordinal)
+			&& result != null
+			&& result.Status == CaptureResultStatus.Failed
+			&& !result.Saved
+			&& result.LimitReached;
+		return (pass, $"投递 {target.Posted} 格，{form.RowsForTest} 行，结果={result?.Status.ToString() ?? "null"}，已保存={result?.Saved}");
+	}
+
+	private static RegionSelectorForm CreateHeadlessForm(
+		Func<ScreenFrame> frameProvider,
+		Func<Point, int, bool> wheelPost,
+		int width = Width,
+		int height = Height,
+		int maxPixels = 30000000)
+	{
+		AppSettings settings = new AppSettings
+		{
+			AutoCopy = false,
+			AutoOpen = false,
+			TrimFixedBars = false,
+			AdaptiveCapture = true,
+			MaxPixels = maxPixels
+		};
+		settings.Normalize();
+		RegionSelectorForm form = new RegionSelectorForm(settings)
+		{
+			FrameProviderForTest = frameProvider,
+			WheelPostForTest = wheelPost
+		};
+		form.StartHeadlessCaptureForTest(new Rectangle(0, 0, width, height));
+		return form;
+	}
+
+	private static void Pump(RegionSelectorForm form, bool endHeadless = true)
+	{
+		SynchronizationContext? previous = SynchronizationContext.Current;
+		SynchronizationContext.SetSynchronizationContext(null);
+		try
+		{
+			form.PumpWheelQueueForTestAsync().GetAwaiter().GetResult();
+		}
+		finally
+		{
+			SynchronizationContext.SetSynchronizationContext(previous);
+			if (endHeadless)
+			{
+				form.EndHeadlessCaptureForTest();
+			}
+		}
+	}
+
+	private static bool ContentMatches(RegionSelectorForm form, SyntheticPage page, int expectedRows, int pageTop)
+	{
+		if (!form.HasContentForTest || form.RowsForTest != expectedRows)
+		{
+			return false;
+		}
+		using Bitmap bitmap = form.BuildBitmapForTest();
+		if (bitmap.Width != Width || bitmap.Height != expectedRows)
+		{
+			return false;
+		}
+		for (int y = 0; y < bitmap.Height; y++)
+		{
+			for (int x = 0; x < bitmap.Width; x++)
+			{
+				if (bitmap.GetPixel(x, y).ToArgb() != page.Pixel(pageTop + y, x))
+				{
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	private sealed class ImmediateScrollTarget
+	{
+		private readonly SyntheticPage _page;
+
+		private readonly int _rowsPerWheelStep;
+
+		private readonly int _frameHeight;
+
+		private int _offset;
+
+		public ImmediateScrollTarget(SyntheticPage page, int rowsPerWheelStep, int frameHeight = Height)
+		{
+			_page = page;
+			_rowsPerWheelStep = rowsPerWheelStep;
+			_frameHeight = frameHeight;
+		}
+
+		public int Posted { get; private set; }
+
+		public ScreenFrame Read()
+		{
+			return _page.Slice(_offset, _frameHeight);
+		}
+
+		public bool Post(Point _, int delta)
+		{
+			Posted++;
+			_offset += Math.Sign(delta) * _rowsPerWheelStep;
+			return true;
+		}
+	}
+
+	private sealed class DeferredScrollTarget
+	{
+		private readonly SyntheticPage _page;
+
+		private readonly int _rowsPerWheelStep;
+
+		private readonly int _paintRowsPerRead;
+
+		private int _paintedOffset;
+
+		public DeferredScrollTarget(SyntheticPage page, int rowsPerWheelStep, int paintRowsPerRead)
+		{
+			_page = page;
+			_rowsPerWheelStep = rowsPerWheelStep;
+			_paintRowsPerRead = paintRowsPerRead;
+		}
+
+		public int Posted { get; private set; }
+
+		public int TargetOffset { get; private set; }
+
+		public ScreenFrame Read()
+		{
+			if (_paintedOffset < TargetOffset)
+			{
+				_paintedOffset = Math.Min(TargetOffset, _paintedOffset + _paintRowsPerRead);
+			}
+			return _page.Slice(_paintedOffset, Height);
+		}
+
+		public bool Post(Point _, int delta)
+		{
+			Posted++;
+			TargetOffset += Math.Sign(delta) * _rowsPerWheelStep;
+			return true;
+		}
+	}
+
+	private sealed class SyntheticPage
+	{
+		private readonly int _width;
+
+		private readonly int _height;
+
+		private readonly int[] _pixels;
+
+		private readonly byte[] _gray;
+
+		public SyntheticPage(int width, int height, int seed)
+		{
+			_width = width;
+			_height = height;
+			_pixels = new int[width * height];
+			_gray = new byte[width * height];
+			uint state = (uint)seed;
+			for (int index = 0; index < _pixels.Length; index++)
+			{
+				state = state * 1664525u + 1013904223u;
+				byte value = (byte)(state >> 24);
+				_gray[index] = value;
+				_pixels[index] = -16777216 | (value << 16) | (value << 8) | value;
+			}
+		}
+
+		public int Pixel(int y, int x)
+		{
+			return _pixels[y * _width + x];
+		}
+
+		public ScreenFrame Slice(int top, int height)
+		{
+			if (top < 0 || top + height > _height)
+			{
+				throw new ArgumentOutOfRangeException(nameof(top));
+			}
+			int[] pixels = new int[_width * height];
+			byte[] gray = new byte[_width * height];
+			Array.Copy(_pixels, top * _width, pixels, 0, pixels.Length);
+			Array.Copy(_gray, top * _width, gray, 0, gray.Length);
+			return new ScreenFrame
+			{
+				Width = _width,
+				Height = height,
+				Gray = gray,
+				Pixels = pixels
+			};
+		}
+	}
+}

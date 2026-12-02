@@ -1,0 +1,1979 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+
+namespace LongShot;
+
+public static class FrameStitcher
+{
+	public const double TrustThreshold = 10.0;
+
+#if DEBUG
+        private static bool TraceEnabled => Environment.GetEnvironmentVariable("LONGSHOT_TRACE") == "1";
+#else
+        private static bool TraceEnabled => false;
+#endif
+
+	private const int CoarseTopK = 5;
+
+	private const double MovingThreshold = 2.0;
+
+	private const double MaxDynamicRowsRatio = 0.4;
+
+	private const double StableContentInlierCeiling = 5.0;
+
+	private const double MinimumStableContentCoverage = 0.1;
+
+	private const double StableSearchAmbiguityMargin = 0.35;
+
+	private const int StableSearchTopK = 12;
+
+	private const double RowProfileAmbiguityMargin = 0.35;
+
+	private const double RowProfileMaxScore = 2.5;
+
+	private const double StrongRowProfileScore = 0.75;
+
+	private const double NoMotionMedianCeiling = 1.5;
+
+	private const double StableRowDifferenceCeiling = 1.5;
+
+	private const double StructuredRowEdgeMean = 3.0;
+
+	private const int StructuredRowStrongEdges = 2;
+
+	private const int StructuredStableRowsMinimum = 3;
+
+	private const double FixedEdgeRatio = 0.25;
+
+	private const double StableFixedEdgeRatio = 0.25;
+
+	private const int CoarseRefineMax = 96;
+
+	private const double HintNoMotionScoreCeiling = 1.0;
+
+	private const double HintTieScoreMargin = 0.05;
+
+	private const double SearchAmbiguityMargin = 0.75;
+
+	private const double PeriodicSearchExactCeiling = 0.25;
+
+	private static int MinOverlapFor(int h)
+	{
+		return Math.Max(24, h / 8);
+	}
+
+	public static bool IsNearlyStatic(ScreenFrame prev, ScreenFrame next, out double score)
+	{
+		score = double.MaxValue;
+		int width = Math.Min(prev.Width, next.Width);
+		int height = Math.Min(prev.Height, next.Height);
+		if (width <= 0 || height < 24)
+		{
+			return false;
+		}
+		return TryEstimateNoMotion(prev.Gray, next.Gray, width, height, allowLargeDynamicArea: true, out score);
+	}
+
+	public static bool IsSettled(ScreenFrame prev, ScreenFrame next, out double score)
+	{
+		if (!IsNearlyStatic(prev, next, out score))
+		{
+			return false;
+		}
+		if (!TryEstimateOffset(prev, next, out int dh, out double offsetScore))
+		{
+			score = offsetScore;
+			return false;
+		}
+		score = offsetScore;
+		return dh == 0;
+	}
+
+	internal static bool TryEstimateRelativeOffset(
+		ScreenFrame first,
+		ScreenFrame frame,
+		int cursor,
+		out int dh,
+		out double score,
+		out int fixedTopRows,
+		out int fixedBottomRows)
+	{
+		if (!TryEstimateOffset(first, frame, out int absoluteDh, out score, out fixedTopRows, out fixedBottomRows))
+		{
+			dh = 0;
+			return false;
+		}
+		dh = absoluteDh - cursor;
+		return true;
+	}
+
+	public static bool TryEstimateOffset(ScreenFrame prev, ScreenFrame next, out int dh, out double score, int hint = 0)
+	{
+		return TryEstimateOffset(prev, next, out dh, out score, out _, out _, hint);
+	}
+
+	public static bool TryEstimateOffset(ScreenFrame prev, ScreenFrame next, out int dh, out double score, out int fixedTopRows, out int fixedBottomRows, int hint = 0)
+	{
+		dh = 0;
+		score = double.MaxValue;
+		fixedTopRows = 0;
+		fixedBottomRows = 0;
+		int num = Math.Min(prev.Width, next.Width);
+		int num2 = Math.Min(prev.Height, next.Height);
+		if (num <= 0 || num2 < 24)
+		{
+			return false;
+		}
+		if (TryEstimateNoMotion(
+			prev.Gray,
+			next.Gray,
+			num,
+			num2,
+			allowLargeDynamicArea: false,
+			out double noMotionScore,
+			out int strictChangedRows))
+		{
+			if (TryProbeCompactMotionBandOffset(prev.Gray, next.Gray, num, num2, hint, out int bandDh, out double bandScore))
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE compact band found dh={bandDh} score={bandScore:F2}");
+				}
+				dh = bandDh;
+				score = bandScore;
+				return true;
+			}
+			if (TryConfirmHintedMotion(prev.Gray, next.Gray, num, num2, hint, out double hintedMotionScore))
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE {num}x{num2} hint={hint} no-motion hinted score={hintedMotionScore:F2}");
+				}
+				dh = hint;
+				score = hintedMotionScore;
+				return true;
+			}
+			if (hint != 0)
+			{
+				if (strictChangedRows > 0 && HasPeriodicStructuredContent(prev.Gray, num, num2))
+				{
+					if (TraceEnabled)
+					{
+						Console.WriteLine($"TRACE {num}x{num2} hinted periodic motion ambiguous dh={hint}");
+					}
+					score = noMotionScore;
+					return false;
+				}
+			}
+			if (hint == 0 && HasPeriodicStructuredContent(prev.Gray, num, num2))
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE {num}x{num2} no-motion periodic ambiguous");
+				}
+				score = noMotionScore;
+				return false;
+			}
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE {num}x{num2} hint={hint} no-motion strict score={noMotionScore:F2}");
+			}
+			dh = 0;
+			score = noMotionScore;
+			return true;
+		}
+		bool largeDynamicNoMotion = TryEstimateNoMotion(prev.Gray, next.Gray, num, num2, allowLargeDynamicArea: true, out double largeDynamicNoMotionScore);
+		bool[] array = MovingRows(prev.Gray, next.Gray, num, num2);
+		int num4 = 0;
+		bool[] array2 = array;
+		for (int i = 0; i < array2.Length; i++)
+		{
+			if (array2[i])
+			{
+				num4++;
+			}
+		}
+		if (num4 < 4)
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE {num}x{num2} hint={hint} moving rows={num4} reject");
+			}
+			return false;
+		}
+		CountEdgeFixedRows(array, out fixedTopRows, out fixedBottomRows);
+		CountStableContentEdges(array, out int stableFixedTopRows, out int stableFixedBottomRows);
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE {num}x{num2} hint={hint} largeNoMotion={largeDynamicNoMotion} score={largeDynamicNoMotionScore:F2} moving={num4} fixed={fixedTopRows}/{fixedBottomRows} stableFixed={stableFixedTopRows}/{stableFixedBottomRows}");
+		}
+		int num5 = num2 - MinOverlapFor(num2) - 1;
+		if (num5 < 4)
+		{
+			return false;
+		}
+		if (largeDynamicNoMotion)
+		{
+			var dynamicResult = SearchStableContent(prev.Gray, next.Gray, num, num2, -num5, num5, hint, stableFixedTopRows, stableFixedBottomRows);
+			if (dynamicResult.Found)
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE dynamic stable found dh={dynamicResult.Dh} score={dynamicResult.Score:F2}");
+				}
+				dh = dynamicResult.Dh;
+				score = dynamicResult.Score;
+				return true;
+			}
+			var dynamicProfile = SearchRowProfileContent(prev.Gray, next.Gray, num, num2, -num5, num5, hint, fixedTopRows, fixedBottomRows);
+			if (dynamicProfile.Found)
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE dynamic profile found dh={dynamicProfile.Dh} score={dynamicProfile.Score:F2}");
+				}
+				dh = dynamicProfile.Dh;
+				score = dynamicProfile.Score;
+				return true;
+			}
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE dynamic stable not found, fallback zero score={largeDynamicNoMotionScore:F2}");
+			}
+			bool hintedStableEvidence = hint != 0
+				&& dynamicResult.Dh != 0
+				&& Math.Abs(dynamicResult.Dh - hint) <= 2;
+			bool hintedProfileEvidence = hint != 0
+				&& dynamicProfile.Dh != 0
+				&& Math.Abs(dynamicProfile.Dh - hint) <= 2;
+			bool agreedPeriodicMotion = Math.Abs(dynamicResult.Dh) > 2
+				&& Math.Abs(dynamicProfile.Dh) > 2
+				&& Math.Abs(dynamicResult.Dh - dynamicProfile.Dh) <= 2;
+			bool hintedUnverifiedMotion = hint != 0
+				&& (Math.Abs(dynamicResult.Dh) > 2 || Math.Abs(dynamicProfile.Dh) > 2);
+			if (hintedStableEvidence || hintedProfileEvidence || agreedPeriodicMotion || hintedUnverifiedMotion)
+			{
+				score = Math.Min(dynamicResult.Score, dynamicProfile.Score);
+				return false;
+			}
+			var edgeRun = LargestMotionRun(array);
+			if (edgeRun.Start > 0 && edgeRun.End < array.Length)
+			{
+				score = largeDynamicNoMotionScore;
+				return false;
+			}
+			dh = 0;
+			score = largeDynamicNoMotionScore;
+			return true;
+		}
+		bool profileProbeAmbiguous = false;
+		if (num4 >= Math.Max(8, num2 * 3 / 4))
+		{
+			long profileProbeStarted = Environment.TickCount64;
+			var profileProbe = SearchRowProfileContent(
+				prev.Gray,
+				next.Gray,
+				num,
+				num2,
+				-num5,
+				num5,
+				hint,
+				fixedTopRows,
+				fixedBottomRows,
+				trimDynamicEdges: true,
+				out bool ambiguous);
+			profileProbeAmbiguous = ambiguous;
+			bool profileHintCompatible = hint == 0 || Math.Abs(profileProbe.Dh - hint) <= 2;
+			if (profileProbe.Found
+				&& profileHintCompatible
+				&& (profileProbe.Score <= StrongRowProfileScore
+					|| VerifyStableCandidate(
+						prev.Gray,
+						next.Gray,
+						num,
+						num2,
+						profileProbe.Dh,
+						stableFixedTopRows,
+						stableFixedBottomRows)))
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE profile probe found dh={profileProbe.Dh} score={profileProbe.Score:F2} elapsed={Environment.TickCount64 - profileProbeStarted}ms");
+				}
+				dh = profileProbe.Dh;
+				score = profileProbe.Score;
+				return true;
+			}
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE profile probe rejected found={profileProbe.Found} dh={profileProbe.Dh} elapsed={Environment.TickCount64 - profileProbeStarted}ms");
+			}
+		}
+		bool searchTrusted = false;
+		int searchDh = 0;
+		double searchScore = double.MaxValue;
+		long searchStarted = Environment.TickCount64;
+		if (num4 >= Math.Max(8, num2 / 16))
+		{
+			(searchTrusted, searchDh, searchScore) = Search(prev.Gray, next.Gray, num, num2, -num5, num5, array, hint);
+		}
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE primary search {Environment.TickCount64 - searchStarted}ms trusted={searchTrusted} score={searchScore:F2}");
+		}
+		if (!searchTrusted || searchScore > 10.0)
+		{
+			bool[] band = ContentBand(array.Length, fixedTopRows, fixedBottomRows);
+			if (!MasksEqual(array, band))
+			{
+				long bandStarted = Environment.TickCount64;
+				var (bandTrusted, bandDh, bandScore) = Search(prev.Gray, next.Gray, num, num2, -num5, num5, band, hint);
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE band search {Environment.TickCount64 - bandStarted}ms trusted={bandTrusted} score={bandScore:F2}");
+				}
+				if (bandTrusted && bandScore <= 10.0)
+				{
+					searchTrusted = true;
+					searchDh = bandDh;
+					searchScore = bandScore;
+				}
+			}
+		}
+		if (searchTrusted
+			&& hint == 0
+			&& profileProbeAmbiguous
+			&& searchScore > PeriodicSearchExactCeiling)
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE periodic search rejected dh={searchDh} score={searchScore:F2}");
+			}
+			searchTrusted = false;
+		}
+		if (!searchTrusted)
+		{
+			if (TrySearchStableOrProfile(
+				prev.Gray,
+				next.Gray,
+				num,
+				num2,
+				-num5,
+				num5,
+				hint,
+				stableFixedTopRows,
+				stableFixedBottomRows,
+				fixedTopRows,
+				fixedBottomRows,
+				out dh,
+				out score))
+			{
+				return true;
+			}
+			score = searchScore;
+			return false;
+		}
+		if (searchScore <= 10.0)
+		{
+			dh = searchDh;
+			score = searchScore;
+			return true;
+		}
+		if ((hint == 0 || Math.Abs(searchDh - hint) <= 2)
+			&& VerifyStableCandidate(
+			prev.Gray,
+			next.Gray,
+			num,
+			num2,
+			searchDh,
+			stableFixedTopRows,
+			stableFixedBottomRows))
+		{
+			dh = searchDh;
+			score = searchScore;
+			return true;
+		}
+		if (TrySearchStableOrProfile(
+			prev.Gray,
+			next.Gray,
+			num,
+			num2,
+			-num5,
+			num5,
+			hint,
+			stableFixedTopRows,
+			stableFixedBottomRows,
+			fixedTopRows,
+			fixedBottomRows,
+			out dh,
+			out score))
+		{
+			return true;
+		}
+		score = searchScore;
+		return false;
+	}
+
+	internal static bool TryEstimateOffsetForWheel(
+		ScreenFrame prev,
+		ScreenFrame next,
+		out int dh,
+		out double score,
+		out int fixedTopRows,
+		out int fixedBottomRows,
+		int hint,
+		int maximumShift)
+	{
+		dh = 0;
+		score = double.MaxValue;
+		fixedTopRows = 0;
+		fixedBottomRows = 0;
+		int width = Math.Min(prev.Width, next.Width);
+		int height = Math.Min(prev.Height, next.Height);
+		if (width <= 0 || height < 24 || hint == 0)
+		{
+			return false;
+		}
+		if (TryEstimateNoMotion(prev.Gray, next.Gray, width, height, allowLargeDynamicArea: false, out double noMotionScore))
+		{
+			score = noMotionScore;
+			return true;
+		}
+		bool[] moving = MovingRows(prev.Gray, next.Gray, width, height);
+		int movingRows = 0;
+		foreach (bool value in moving)
+		{
+			if (value)
+			{
+				movingRows++;
+			}
+		}
+		if (movingRows < 4)
+		{
+			return false;
+		}
+		CountEdgeFixedRows(moving, out fixedTopRows, out fixedBottomRows);
+		int fullRange = height - MinOverlapFor(height) - 1;
+		if (fullRange < 4)
+		{
+			return false;
+		}
+		int expected = Math.Abs(hint);
+		int limit = Math.Min(fullRange, Math.Max(64, Math.Min(Math.Max(0, maximumShift), expected * 4 + 48)));
+		int min = hint > 0 ? -8 : -limit;
+		int max = hint > 0 ? limit : 8;
+		int contentTop = Math.Clamp(fixedTopRows, 0, height - 1);
+		int contentBottom = Math.Clamp(height - Math.Max(0, fixedBottomRows), contentTop + 1, height);
+		int contentRows = contentBottom - contentTop;
+		if (contentRows < MinOverlapFor(height))
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE wheel content rows={contentRows} reject");
+			}
+			return false;
+		}
+		double[] prevMeans = RowMeans(prev.Gray, width, height);
+		double[] nextMeans = RowMeans(next.Gray, width, height);
+		double bestScore = double.MaxValue;
+		double secondScore = double.MaxValue;
+		int bestDh = 0;
+		int secondDh = 0;
+		int bestMatches = 0;
+		int secondMatches = 0;
+		void Consider(int candidate, (double Score, int Matches) scored)
+		{
+			if (scored.Score < bestScore)
+			{
+				if (Math.Abs(candidate - bestDh) > 2)
+				{
+					secondScore = bestScore;
+					secondDh = bestDh;
+					secondMatches = bestMatches;
+				}
+				bestScore = scored.Score;
+				bestDh = candidate;
+				bestMatches = scored.Matches;
+			}
+			else if (Math.Abs(candidate - bestDh) > 2 && scored.Score < secondScore)
+			{
+				secondScore = scored.Score;
+				secondDh = candidate;
+				secondMatches = scored.Matches;
+			}
+		}
+		for (int candidate = min; candidate <= max; candidate += 2)
+		{
+			Consider(candidate, ScoreRowProfile(prevMeans, nextMeans, contentTop, contentBottom, candidate));
+		}
+		if (hint >= min && hint <= max && (Math.Abs(hint - bestDh) > 2 || Math.Abs(hint) % 2 != 0))
+		{
+			Consider(hint, ScoreRowProfile(prevMeans, nextMeans, contentTop, contentBottom, hint));
+		}
+		int bestOverlap = contentRows - Math.Abs(bestDh);
+		if (bestScore == double.MaxValue
+			|| bestOverlap < MinOverlapFor(contentRows)
+			|| bestMatches < Math.Max(8, bestOverlap / 25))
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE wheel best={bestDh} score={bestScore:F2} matches={bestMatches} reject");
+			}
+			return false;
+		}
+		int fixedTop = fixedTopRows;
+		int fixedBottom = fixedBottomRows;
+		bool TryConfirm(int candidate, out int confirmedDh, out double confirmedScore)
+		{
+			confirmedDh = 0;
+			confirmedScore = double.MaxValue;
+			int narrowMin = Math.Max(min, candidate - 3);
+			int narrowMax = Math.Min(max, candidate + 3);
+			var result = Search(prev.Gray, next.Gray, width, height, narrowMin, narrowMax, moving, hint);
+			if (!result.Found || result.Score > TrustThreshold)
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE wheel candidate={candidate} searchDh={result.Dh} found={result.Found} score={result.Score:F2} reject");
+				}
+				return false;
+			}
+			if (result.Score > StrongRowProfileScore
+				&& !VerifyStableCandidate(prev.Gray, next.Gray, width, height, result.Dh, fixedTop, fixedBottom))
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE wheel candidate={candidate} searchDh={result.Dh} score={result.Score:F2} verifyReject");
+				}
+				return false;
+			}
+			confirmedDh = result.Dh;
+			confirmedScore = result.Score;
+			return true;
+		}
+		bool ambiguous = secondScore <= bestScore + RowProfileAmbiguityMargin
+			&& secondMatches >= Math.Max(8, (contentRows - Math.Abs(secondDh)) / 25)
+			&& Math.Abs(secondDh - bestDh) > 2;
+		if (!TryConfirm(bestDh, out dh, out score))
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE wheel best={bestDh}/{bestScore:F2} ambiguous={ambiguous} confirmReject");
+			}
+			return false;
+		}
+		if (ambiguous)
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE wheel best={bestDh}/{bestScore:F2} second={secondDh}/{secondScore:F2} ambiguous");
+			}
+			if (!TryConfirm(secondDh, out int secondConfirmedDh, out double secondConfirmedScore))
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE wheel accepted best={dh} score={score:F2} second rejected");
+				}
+				return true;
+			}
+			if (Math.Abs(secondConfirmedDh - dh) <= 2)
+			{
+				if (secondConfirmedScore < score)
+				{
+					dh = secondConfirmedDh;
+					score = secondConfirmedScore;
+				}
+				return true;
+			}
+			if (score + SearchAmbiguityMargin < secondConfirmedScore)
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE wheel accepted best={dh} score={score:F2} over second={secondConfirmedDh} score={secondConfirmedScore:F2}");
+				}
+				return true;
+			}
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE wheel ambiguous confirmed dh={dh}/{secondConfirmedDh} score={score:F2}/{secondConfirmedScore:F2}");
+			}
+			return false;
+		}
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE wheel accepted dh={dh} score={score:F2}");
+		}
+		return true;
+	}
+
+	private static (double Score, int Matches) ScoreRowProfile(
+		double[] prevMeans,
+		double[] nextMeans,
+		int contentTop,
+		int contentBottom,
+		int dh)
+	{
+		int contentRows = contentBottom - contentTop;
+		int shift = Math.Abs(dh);
+		int overlap = contentRows - shift;
+		if (overlap < MinOverlapFor(contentRows))
+		{
+			return (Score: double.MaxValue, Matches: 0);
+		}
+		int prevStart = contentTop + ((dh >= 0) ? shift : 0);
+		int nextStart = contentTop + ((dh < 0) ? shift : 0);
+		double sum = 0.0;
+		int matches = 0;
+		for (int row = 0; row < overlap; row++)
+		{
+			double difference = Math.Abs(prevMeans[prevStart + row] - nextMeans[nextStart + row]);
+			sum += difference;
+			if (difference <= 1.5)
+			{
+				matches++;
+			}
+		}
+		return (Score: sum / (double)overlap, Matches: matches);
+	}
+
+	private static bool VerifyStableCandidate(
+		byte[] prev,
+		byte[] next,
+		int width,
+		int height,
+		int dh,
+		int fixedTopRows,
+		int fixedBottomRows)
+	{
+		int contentTop = Math.Clamp(fixedTopRows, 0, height - 1);
+		int contentBottom = Math.Clamp(height - Math.Max(0, fixedBottomRows), contentTop + 1, height);
+		int structureStep = ((width > 512) ? 4 : 2);
+		bool[] prevStructure = BuildStructureMask(prev, width, height, structureStep);
+		bool[] nextStructure = BuildStructureMask(next, width, height, structureStep);
+		int refineColumnStep = ((width > 1024) ? 4 : 2);
+		var evaluated = EvaluateStableContentCandidate(
+			prev,
+			next,
+			width,
+			height,
+			dh,
+			1,
+			refineColumnStep,
+			prevStructure,
+			nextStructure,
+			contentTop,
+			contentBottom);
+		var candidate = (Dh: dh, evaluated.Score, evaluated.Inliers, evaluated.Structured, evaluated.Mean);
+		return HasEnoughStableContent(candidate, contentTop, contentBottom);
+	}
+
+	private static bool TryProbeCompactMotionBandOffset(
+		byte[] prev,
+		byte[] next,
+		int width,
+		int height,
+		int hint,
+		out int dh,
+		out double score)
+	{
+		dh = 0;
+		score = double.MaxValue;
+		var band = LargestMotionRun(MovingRows(prev, next, width, height));
+		int bandRows = band.End - band.Start;
+		if (bandRows < Math.Max(12, height / 40) || bandRows >= height * 2 / 3)
+		{
+			return false;
+		}
+		int bandBottomRows = height - band.End;
+		int maximumShift = height - MinOverlapFor(height) - 1;
+		if (maximumShift < 4)
+		{
+			return false;
+		}
+		var profile = SearchRowProfileContent(
+			prev,
+			next,
+			width,
+			height,
+			-maximumShift,
+			maximumShift,
+			hint,
+			band.Start,
+			bandBottomRows,
+			trimDynamicEdges: false);
+		if (!profile.Found || Math.Abs(profile.Dh) < 4)
+		{
+			return false;
+		}
+		if (profile.Score > StrongRowProfileScore
+			&& !VerifyStableCandidate(prev, next, width, height, profile.Dh, band.Start, bandBottomRows))
+		{
+			return false;
+		}
+		dh = profile.Dh;
+		score = profile.Score;
+		return true;
+	}
+
+	private static bool TryConfirmHintedMotion(byte[] prev, byte[] next, int w, int h, int hint, out double score)
+	{
+		score = double.MaxValue;
+		int shift = Math.Abs(hint);
+		if (shift < 4 || shift > h - MinOverlapFor(h) - 1)
+		{
+			return false;
+		}
+		score = NormalizedSad(prev, next, w, h, hint, 1, null);
+		return score <= HintNoMotionScoreCeiling;
+	}
+
+	private static bool HasPeriodicStructuredContent(byte[] pixels, int w, int h)
+	{
+		int horizontalStep = ((w > 512) ? 4 : 2);
+		int structuredRows = 0;
+		for (int row = 0; row < h; row += 2)
+		{
+			if (RowHasStructure(pixels, w, row, horizontalStep)
+				&& ++structuredRows >= Math.Max(3, h / 100))
+			{
+				break;
+			}
+		}
+		if (structuredRows < Math.Max(3, h / 100))
+		{
+			return false;
+		}
+		double[] means = RowMeans(pixels, w, h);
+		int maximumShift = h - MinOverlapFor(h) - 1;
+		int minimumRun = Math.Max(MinOverlapFor(h), h / 3);
+		int longestRun = 0;
+		int longestShift = 0;
+		for (int shift = 4; shift <= maximumShift; shift++)
+		{
+			int overlap = h - shift;
+			int currentRun = 0;
+			for (int row = 0; row < overlap; row++)
+			{
+				if (Math.Abs(means[row] - means[row + shift]) <= 0.25)
+				{
+					currentRun++;
+					if (currentRun >= minimumRun)
+					{
+						if (TraceEnabled)
+						{
+							Console.WriteLine($"TRACE periodic rows={h} shift={shift} run={currentRun} min={minimumRun}");
+						}
+						return true;
+					}
+					if (currentRun > longestRun)
+					{
+						longestRun = currentRun;
+						longestShift = shift;
+					}
+				}
+				else
+				{
+					currentRun = 0;
+				}
+			}
+		}
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE periodic rows={h} longest={longestRun} shift={longestShift} min={minimumRun}");
+		}
+		return false;
+	}
+
+	private static (int Start, int End) LargestMotionRun(bool[] moving)
+	{
+		int largestStart = 0;
+		int largestEnd = 0;
+		int currentStart = 0;
+		int currentLength = 0;
+		for (int i = 0; i < moving.Length; i++)
+		{
+			if (moving[i])
+			{
+				if (currentLength == 0)
+				{
+					currentStart = i;
+				}
+				currentLength++;
+				if (currentLength > largestEnd - largestStart)
+				{
+					largestStart = currentStart;
+					largestEnd = i + 1;
+				}
+			}
+			else
+			{
+				currentLength = 0;
+			}
+		}
+		return (largestStart, largestEnd);
+	}
+
+	private static bool TrySearchStableOrProfile(
+		byte[] prev,
+		byte[] next,
+		int width,
+		int height,
+		int min,
+		int max,
+		int hint,
+		int stableFixedTopRows,
+		int stableFixedBottomRows,
+		int fixedTopRows,
+		int fixedBottomRows,
+		out int dh,
+		out double score)
+	{
+		dh = 0;
+		score = double.MaxValue;
+		long stableStarted = Environment.TickCount64;
+		var stableResult = SearchStableContent(prev, next, width, height, min, max, hint, stableFixedTopRows, stableFixedBottomRows);
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE stable search {Environment.TickCount64 - stableStarted}ms");
+		}
+		if (stableResult.Found)
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE stable found dh={stableResult.Dh} score={stableResult.Score:F2}");
+			}
+			dh = stableResult.Dh;
+			score = stableResult.Score;
+			return true;
+		}
+		long profileStarted = Environment.TickCount64;
+		var profileResult = SearchRowProfileContent(prev, next, width, height, min, max, hint, fixedTopRows, fixedBottomRows);
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE profile search {Environment.TickCount64 - profileStarted}ms");
+		}
+		if (profileResult.Found)
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE profile found dh={profileResult.Dh} score={profileResult.Score:F2}");
+			}
+			dh = profileResult.Dh;
+			score = profileResult.Score;
+			return true;
+		}
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE stable not found candidate={stableResult.Dh}:{stableResult.Score:F2}");
+		}
+		return false;
+	}
+
+	private static bool[] ContentBand(int height, int top, int bottom)
+	{
+		bool[] array = new bool[height];
+		int end = Math.Max(top, height - bottom);
+		for (int i = top; i < end; i++)
+		{
+			array[i] = true;
+		}
+		return array;
+	}
+
+	private static bool MasksEqual(bool[] left, bool[] right)
+	{
+		if (left.Length != right.Length)
+		{
+			return false;
+		}
+		for (int i = 0; i < left.Length; i++)
+		{
+			if (left[i] != right[i])
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static void CountEdgeFixedRows(bool[] moving, out int top, out int bottom)
+	{
+		top = 0;
+		while (top < moving.Length && !moving[top])
+		{
+			top++;
+		}
+		bottom = 0;
+		while (bottom < moving.Length - top && !moving[moving.Length - 1 - bottom])
+		{
+			bottom++;
+		}
+		int maxEdge = Math.Max(0, moving.Length - MinOverlapFor(moving.Length));
+		top = Math.Min(top, maxEdge);
+		bottom = Math.Min(bottom, maxEdge - top);
+	}
+
+	private static int FixedRunFor(int h)
+	{
+		return Math.Max(20, h / 32);
+	}
+
+	private static bool[] MovingRows(byte[] prev, byte[] next, int w, int h)
+	{
+		double[] rowDifferences = RowDifferences(prev, next, w, h);
+		bool[] array = new bool[h];
+		for (int i = 0; i < h; i++)
+		{
+			array[i] = rowDifferences[i] > MovingThreshold;
+		}
+		bool[] array2 = new bool[h];
+		int num2 = FixedRunFor(h);
+		int k = 0;
+		while (k < h)
+		{
+			if (array[k])
+			{
+				array2[k] = true;
+				k++;
+				continue;
+			}
+			int num3 = k;
+			for (; k < h && !array[k]; k++)
+			{
+			}
+			bool flag = k - num3 >= num2;
+			for (int l = num3; l < k; l++)
+			{
+				array2[l] = !flag;
+			}
+		}
+		return array2;
+	}
+
+	private static double[] RowDifferences(byte[] prev, byte[] next, int w, int h)
+	{
+		double[] array = new double[h];
+		int step = ((w > 512) ? 4 : 2);
+		for (int i = 0; i < h; i++)
+		{
+			int num = i * w;
+			long num2 = 0L;
+			int num3 = 0;
+			for (int j = 0; j < w; j += step)
+			{
+				num2 += Math.Abs(prev[num + j] - next[num + j]);
+				num3++;
+			}
+			array[i] = ((num3 > 0) ? ((double)num2 / (double)num3) : double.MaxValue);
+		}
+		return array;
+	}
+
+	private static bool TryEstimateNoMotion(byte[] prev, byte[] next, int w, int h, bool allowLargeDynamicArea, out double score)
+	{
+		return TryEstimateNoMotion(prev, next, w, h, allowLargeDynamicArea, out score, out _);
+	}
+
+	private static bool TryEstimateNoMotion(
+		byte[] prev,
+		byte[] next,
+		int w,
+		int h,
+		bool allowLargeDynamicArea,
+		out double score,
+		out int changedRows)
+	{
+		score = double.MaxValue;
+		changedRows = 0;
+		double[] rowDifferences = RowDifferences(prev, next, w, h);
+		bool[] moving = new bool[h];
+		for (int i = 0; i < h; i++)
+		{
+			moving[i] = rowDifferences[i] > MovingThreshold;
+			if (moving[i])
+			{
+				changedRows++;
+			}
+		}
+		if (changedRows == 0)
+		{
+			score = 0.0;
+			return true;
+		}
+		double[] sorted = (double[])rowDifferences.Clone();
+		Array.Sort(sorted);
+		score = sorted[sorted.Length / 2];
+		bool dynamicRatioOk = (double)changedRows / (double)h <= MaxDynamicRowsRatio;
+		bool medianOk = score <= NoMotionMedianCeiling;
+		int horizontalStep = ((w > 512) ? 4 : 2);
+		int structuredStableRows = 0;
+		for (int i = 0; i < h; i++)
+		{
+			if (rowDifferences[i] <= StableRowDifferenceCeiling
+				&& RowHasStructure(prev, w, i, horizontalStep))
+			{
+				structuredStableRows++;
+			}
+		}
+		bool compactMotion = HasCompactMotion(moving);
+		if (dynamicRatioOk && medianOk && compactMotion && structuredStableRows >= StructuredStableRowsMinimum)
+		{
+			return true;
+		}
+		if (allowLargeDynamicArea && compactMotion && structuredStableRows >= Math.Max(6, h / 80))
+		{
+			return true;
+		}
+		return false;
+	}
+
+	private static bool HasCompactMotion(bool[] moving)
+	{
+		int total = 0;
+		int largestRun = 0;
+		int currentRun = 0;
+		foreach (bool value in moving)
+		{
+			if (!value)
+			{
+				currentRun = 0;
+				continue;
+			}
+			total++;
+			currentRun++;
+			largestRun = Math.Max(largestRun, currentRun);
+		}
+		int allowedIsolatedRows = Math.Max(4, moving.Length / 100);
+		return total - largestRun <= allowedIsolatedRows;
+	}
+
+	private static void CountFixedEdgesCapped(bool[] moving, out int top, out int bottom)
+	{
+		top = 0;
+		while (top < moving.Length && !moving[top])
+		{
+			top++;
+		}
+		bottom = 0;
+		while (bottom < moving.Length - top && !moving[moving.Length - 1 - bottom])
+		{
+			bottom++;
+		}
+		int maximumEdge = Math.Max(0, (int)((double)moving.Length * FixedEdgeRatio));
+		if (top > maximumEdge)
+		{
+			top = 0;
+		}
+		if (bottom > maximumEdge)
+		{
+			bottom = 0;
+		}
+	}
+
+	private static void CountStableContentEdges(bool[] moving, out int top, out int bottom)
+	{
+		CountFixedEdgesCapped(moving, out top, out bottom);
+		int limit = Math.Max(1, (int)((double)moving.Length * StableFixedEdgeRatio));
+		if (top > limit)
+		{
+			top = 0;
+		}
+		if (bottom > limit)
+		{
+			bottom = 0;
+		}
+	}
+
+	private static bool RowHasStructure(byte[] pixels, int w, int row, int step)
+	{
+		int offset = row * w;
+		long edgeTotal = 0L;
+		int strongEdges = 0;
+		int samples = 0;
+		for (int column = step; column < w; column += step)
+		{
+			int difference = Math.Abs(pixels[offset + column] - pixels[offset + column - step]);
+			edgeTotal += difference;
+			if (difference >= 16)
+			{
+				strongEdges++;
+			}
+			samples++;
+		}
+		return samples > 0
+			&& strongEdges >= StructuredRowStrongEdges
+			&& (double)edgeTotal / (double)samples >= StructuredRowEdgeMean;
+	}
+
+	private static (bool Found, int Dh, double Score) SearchStableContent(byte[] prev, byte[] next, int w, int h, int min, int max, int hint, int fixedTopRows, int fixedBottomRows)
+	{
+		min = Math.Min(min, 0);
+		max = Math.Max(max, 0);
+		int contentTop = Math.Clamp(fixedTopRows, 0, h - 1);
+		int contentBottom = Math.Clamp(h - Math.Max(0, fixedBottomRows), contentTop + 1, h);
+		int structureStep = ((w > 512) ? 4 : 2);
+		bool[] prevStructure = BuildStructureMask(prev, w, h, structureStep);
+		bool[] nextStructure = BuildStructureMask(next, w, h, structureStep);
+		int structureRows = Math.Min(CountTrue(prevStructure), CountTrue(nextStructure));
+		if (TraceEnabled)
+		{
+			string structuredSample = string.Join(",", Enumerable.Range(0, h).Where(row => prevStructure[row] && row < contentTop + 420).Take(24));
+			Console.WriteLine($"TRACE stable structures prev={CountTrue(prevStructure)} next={CountTrue(nextStructure)} sample={structuredSample}");
+		}
+		if (structureRows < Math.Max(12, h / 6))
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE stable structure rows={structureRows} below {Math.Max(12, h / 6)}");
+			}
+			return (Found: false, Dh: 0, Score: double.MaxValue);
+		}
+		int coarseRowStep = (structureRows >= Math.Max(24, h / 8)
+			&& structureRows >= h * 3 / 4) ? 3 : 1;
+		int coarseColumnStep = ((w > 1024) ? 8 : 4);
+		List<int> shifts = new List<int>(max - min + 1);
+		for (int shift = min; shift <= max; shift++)
+		{
+			shifts.Add(shift);
+		}
+		double[] coarseScores = new double[shifts.Count];
+		long coarseStarted = Environment.TickCount64;
+		Parallel.For(0, shifts.Count, delegate(int index)
+		{
+			var candidate = EvaluateStableContentCandidate(prev, next, w, h, shifts[index], coarseRowStep, coarseColumnStep, prevStructure, nextStructure, contentTop, contentBottom);
+			coarseScores[index] = candidate.Score;
+		});
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE stable coarse {Environment.TickCount64 - coarseStarted}ms rows={coarseRowStep} columns={coarseColumnStep}");
+		}
+		List<(int Dh, double Score)> coarse = new List<(int Dh, double Score)>(shifts.Count);
+		for (int i = 0; i < shifts.Count; i++)
+		{
+			if (coarseScores[i] < double.MaxValue)
+			{
+				coarse.Add((shifts[i], coarseScores[i]));
+			}
+		}
+		if (coarse.Count == 0)
+		{
+			return (Found: false, Dh: 0, Score: double.MaxValue);
+		}
+		SortStableCandidates(coarse, hint);
+		HashSet<int> refinedShifts = new HashSet<int>();
+		foreach (var candidate2 in coarse.Take(StableSearchTopK))
+		{
+			int start = Math.Max(min, candidate2.Dh - 2);
+			int end = Math.Min(max, candidate2.Dh + 2);
+			for (int shift2 = start; shift2 <= end; shift2++)
+			{
+				refinedShifts.Add(shift2);
+			}
+		}
+		if (hint != 0)
+		{
+			int start = Math.Max(min, hint - 2);
+			int end = Math.Min(max, hint + 2);
+			for (int shift2 = start; shift2 <= end; shift2++)
+			{
+				refinedShifts.Add(shift2);
+			}
+		}
+		refinedShifts.Add(0);
+		int refineColumnStep = ((w > 1024) ? 4 : 2);
+		List<(int Dh, double Score, int Inliers, int Structured, double Mean)> refined = new List<(int Dh, double Score, int Inliers, int Structured, double Mean)>(refinedShifts.Count);
+		long refineStarted = Environment.TickCount64;
+		foreach (int shift3 in refinedShifts)
+		{
+			var candidate3 = EvaluateStableContentCandidate(prev, next, w, h, shift3, 1, refineColumnStep, prevStructure, nextStructure, contentTop, contentBottom);
+			if (candidate3.Structured > 0)
+			{
+				refined.Add((shift3, candidate3.Score, candidate3.Inliers, candidate3.Structured, candidate3.Mean));
+			}
+		}
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE stable refine {Environment.TickCount64 - refineStarted}ms shifts={refinedShifts.Count}");
+		}
+		if (refined.Count == 0)
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine("TRACE stable refined empty");
+			}
+			return (Found: false, Dh: 0, Score: double.MaxValue);
+		}
+		refined.Sort(((int Dh, double Score, int Inliers, int Structured, double Mean) a, (int Dh, double Score, int Inliers, int Structured, double Mean) b) =>
+		{
+			int scoreOrder = a.Score.CompareTo(b.Score);
+			if (scoreOrder != 0)
+			{
+				return scoreOrder;
+			}
+			int aHint = ((hint == 0) ? Math.Abs(a.Dh) : Math.Abs(a.Dh - hint));
+			int bHint = ((hint == 0) ? Math.Abs(b.Dh) : Math.Abs(b.Dh - hint));
+			int hintOrder = aHint.CompareTo(bHint);
+			if (hintOrder != 0)
+			{
+				return hintOrder;
+			}
+			return Math.Abs(a.Dh).CompareTo(Math.Abs(b.Dh));
+		});
+		var best = refined[0];
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE stable content={contentTop}..{contentBottom} candidates={string.Join(",", refined.Take(8).Select(item => $"{item.Dh}:{item.Score:F2}/{item.Inliers}:{item.Structured}"))}");
+			Console.WriteLine($"TRACE stable inliers={string.Join(",", refined.OrderByDescending(item => item.Inliers).Take(16).Select(item => $"{item.Dh}:{item.Inliers}:{item.Score:F2}"))}");
+		}
+		bool hinted = false;
+		if (hint != 0)
+		{
+			bool foundHint = false;
+			var hintedCandidate = default((int Dh, double Score, int Inliers, int Structured, double Mean));
+			foreach (var candidate4 in refined)
+			{
+				if (Math.Abs(candidate4.Dh - hint) > 2
+					|| !HasEnoughStableContent(candidate4, contentTop, contentBottom))
+				{
+					continue;
+				}
+				if (!foundHint
+					|| Math.Abs(candidate4.Dh - hint) < Math.Abs(hintedCandidate.Dh - hint)
+					|| (Math.Abs(candidate4.Dh - hint) == Math.Abs(hintedCandidate.Dh - hint)
+						&& candidate4.Score < hintedCandidate.Score))
+				{
+					hintedCandidate = candidate4;
+					foundHint = true;
+				}
+			}
+			if (foundHint)
+			{
+				bool bestUsable = HasEnoughStableContent(best, contentTop, contentBottom);
+				bool comparable = !bestUsable
+					|| hintedCandidate.Score <= best.Score + StableSearchAmbiguityMargin
+					|| HasComparableStableEvidence(hintedCandidate, best, contentTop, contentBottom);
+				if (comparable)
+				{
+					best = hintedCandidate;
+					hinted = true;
+				}
+			}
+		}
+		if (!HasEnoughStableContent(best, contentTop, contentBottom))
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE stable best {best.Dh} insufficient evidence inliers={best.Inliers} structured={best.Structured}");
+			}
+			return (Found: false, Dh: best.Dh, Score: best.Score);
+		}
+		if (best.Dh != 0
+			&& hint != 0
+			&& Math.Sign(best.Dh) != Math.Sign(hint)
+			&& Math.Abs(best.Dh - hint) > Math.Max(24, Math.Abs(hint) / 2))
+		{
+			return (Found: false, Dh: best.Dh, Score: best.Score);
+		}
+		if (!hinted)
+		{
+			foreach (var candidate4 in refined)
+			{
+				if (Math.Abs(candidate4.Dh - best.Dh) <= 2
+					|| !HasEnoughStableContent(candidate4, contentTop, contentBottom))
+				{
+					continue;
+				}
+				bool scoreAmbiguous = candidate4.Score <= best.Score + StableSearchAmbiguityMargin;
+				bool evidenceAmbiguous = HasComparableStableEvidence(candidate4, best, contentTop, contentBottom);
+				if (scoreAmbiguous || evidenceAmbiguous)
+				{
+					if (TraceEnabled)
+					{
+						Console.WriteLine($"TRACE stable ambiguous best={best.Dh} other={candidate4.Dh} score={candidate4.Score:F2} inliers={candidate4.Inliers}");
+					}
+					return (Found: false, Dh: best.Dh, Score: best.Score);
+				}
+			}
+		}
+		return (Found: true, Dh: best.Dh, Score: best.Score);
+	}
+
+	private static (bool Found, int Dh, double Score) SearchRowProfileContent(
+		byte[] prev,
+		byte[] next,
+		int w,
+		int h,
+		int min,
+		int max,
+		int hint,
+		int fixedTopRows,
+		int fixedBottomRows,
+		bool trimDynamicEdges = true)
+	{
+		return SearchRowProfileContent(
+			prev,
+			next,
+			w,
+			h,
+			min,
+			max,
+			hint,
+			fixedTopRows,
+			fixedBottomRows,
+			trimDynamicEdges,
+			out _);
+	}
+
+	private static (bool Found, int Dh, double Score) SearchRowProfileContent(
+		byte[] prev,
+		byte[] next,
+		int w,
+		int h,
+		int min,
+		int max,
+		int hint,
+		int fixedTopRows,
+		int fixedBottomRows,
+		bool trimDynamicEdges,
+		out bool ambiguous)
+	{
+		ambiguous = false;
+		int contentTop = Math.Clamp(fixedTopRows, 0, h - 1);
+		int contentBottom = Math.Clamp(h - Math.Max(0, fixedBottomRows), contentTop + 1, h);
+		if (trimDynamicEdges)
+		{
+			TrimDynamicProfileEdges(prev, next, w, h, fixedTopRows, fixedBottomRows, ref contentTop, ref contentBottom);
+		}
+		int contentRows = contentBottom - contentTop;
+		if (contentRows < MinOverlapFor(h))
+		{
+			return (Found: false, Dh: 0, Score: double.MaxValue);
+		}
+		double[] prevMeans = RowMeans(prev, w, h);
+		double[] nextMeans = RowMeans(next, w, h);
+		List<(int Dh, double Score, int Matches)> candidates = new List<(int Dh, double Score, int Matches)>(max - min + 1);
+		for (int dh = min; dh <= max; dh++)
+		{
+			int shift = Math.Abs(dh);
+			int overlap = contentRows - shift;
+			if (overlap < MinOverlapFor(contentRows))
+			{
+				continue;
+			}
+			int prevStart = contentTop + ((dh >= 0) ? shift : 0);
+			int nextStart = contentTop + ((dh < 0) ? shift : 0);
+			double[] differences = new double[overlap];
+			int matches = 0;
+			for (int row = 0; row < overlap; row++)
+			{
+				double difference = Math.Abs(prevMeans[prevStart + row] - nextMeans[nextStart + row]);
+				differences[row] = difference;
+				if (difference <= 1.5)
+				{
+					matches++;
+				}
+			}
+			Array.Sort(differences);
+			int kept = Math.Max(1, (int)Math.Ceiling((double)differences.Length * 0.65));
+			double sum = 0.0;
+			for (int row = 0; row < kept; row++)
+			{
+				sum += differences[row];
+			}
+			double score = differences[kept - 1] * 0.75 + (sum / (double)kept) * 0.25;
+			candidates.Add((dh, score, matches));
+		}
+		if (candidates.Count == 0)
+		{
+			return (Found: false, Dh: 0, Score: double.MaxValue);
+		}
+		candidates.Sort((a, b) =>
+		{
+			int scoreOrder = a.Score.CompareTo(b.Score);
+			if (scoreOrder != 0)
+			{
+				return scoreOrder;
+			}
+			int aHint = ((hint == 0) ? Math.Abs(a.Dh) : Math.Abs(a.Dh - hint));
+			int bHint = ((hint == 0) ? Math.Abs(b.Dh) : Math.Abs(b.Dh - hint));
+			int hintOrder = aHint.CompareTo(bHint);
+			return (hintOrder != 0) ? hintOrder : Math.Abs(a.Dh).CompareTo(Math.Abs(b.Dh));
+		});
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE profile candidates {string.Join(",", candidates.Take(10).Select(item => $"{item.Dh}:{item.Score:F2}/{item.Matches}"))}");
+		}
+		var best = candidates[0];
+		bool hinted = false;
+		if (hint != 0)
+		{
+			bool foundHint = false;
+			var hintedCandidate = default((int Dh, double Score, int Matches));
+			foreach (var candidate in candidates)
+			{
+				if (Math.Abs(candidate.Dh - hint) > 2
+					|| candidate.Score > best.Score + 0.75
+					|| !HasEnoughRowProfile(candidate, contentRows))
+				{
+					continue;
+				}
+				if (!foundHint
+					|| Math.Abs(candidate.Dh - hint) < Math.Abs(hintedCandidate.Dh - hint)
+					|| (Math.Abs(candidate.Dh - hint) == Math.Abs(hintedCandidate.Dh - hint)
+						&& candidate.Score < hintedCandidate.Score))
+				{
+					hintedCandidate = candidate;
+					foundHint = true;
+				}
+			}
+			if (foundHint)
+			{
+				best = hintedCandidate;
+				hinted = true;
+			}
+		}
+		if (best.Score > RowProfileMaxScore || !HasEnoughRowProfile(best, contentRows))
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE profile best={best.Dh} score={best.Score:F2} matches={best.Matches} insufficient");
+			}
+			return (Found: false, Dh: best.Dh, Score: best.Score);
+		}
+		if (!hinted)
+		{
+			foreach (var candidate in candidates)
+			{
+				if (Math.Abs(candidate.Dh - best.Dh) <= 2
+					|| !HasEnoughRowProfile(candidate, contentRows))
+				{
+					continue;
+				}
+				if (candidate.Score <= best.Score + RowProfileAmbiguityMargin)
+				{
+					if (TraceEnabled)
+					{
+						Console.WriteLine($"TRACE profile ambiguous best={best.Dh} other={candidate.Dh} scores={best.Score:F2}/{candidate.Score:F2}");
+					}
+					ambiguous = true;
+					return (Found: false, Dh: best.Dh, Score: best.Score);
+				}
+			}
+		}
+		return (Found: true, Dh: best.Dh, Score: best.Score);
+	}
+
+	private static void TrimDynamicProfileEdges(
+		byte[] prev,
+		byte[] next,
+		int w,
+		int h,
+		int fixedTopRows,
+		int fixedBottomRows,
+		ref int contentTop,
+		ref int contentBottom)
+	{
+		double[] differences = RowDifferences(prev, next, w, h);
+		double[] sorted = (double[])differences.Clone();
+		Array.Sort(sorted);
+		double threshold = Math.Max(24.0, sorted[sorted.Length / 2] * 8.0);
+		int minimumRun = Math.Max(12, h / 50);
+		int fixedTop = Math.Clamp(fixedTopRows, 0, h - 1);
+		int fixedBottom = Math.Clamp(fixedBottomRows, 0, h - fixedTop - 1);
+		int topRun = 0;
+		while (fixedTop + topRun < h - fixedBottom
+			&& differences[fixedTop + topRun] > threshold)
+		{
+			topRun++;
+		}
+		int bottomRun = 0;
+		while (h - fixedBottom - 1 - bottomRun >= fixedTop
+			&& differences[h - fixedBottom - 1 - bottomRun] > threshold)
+		{
+			bottomRun++;
+		}
+		if (topRun < minimumRun)
+		{
+			topRun = 0;
+		}
+		if (bottomRun < minimumRun)
+		{
+			bottomRun = 0;
+		}
+		int available = contentBottom - contentTop;
+		int maximumTrimmed = Math.Max(0, available - Math.Max(MinOverlapFor(available), available / 3));
+		if (topRun + bottomRun > maximumTrimmed)
+		{
+			if (topRun >= bottomRun)
+			{
+				bottomRun = 0;
+			}
+			else
+			{
+				topRun = 0;
+			}
+		}
+		contentTop = Math.Min(contentBottom - 1, contentTop + topRun);
+		contentBottom = Math.Max(contentTop + 1, contentBottom - bottomRun);
+	}
+
+	private static bool HasEnoughRowProfile((int Dh, double Score, int Matches) candidate, int contentRows)
+	{
+		int overlap = contentRows - Math.Abs(candidate.Dh);
+		return overlap >= MinOverlapFor(contentRows)
+			&& candidate.Matches >= Math.Max(8, overlap / 25);
+	}
+
+	private static double[] RowMeans(byte[] pixels, int w, int h)
+	{
+		double[] means = new double[h];
+		int step = ((w > 512) ? 4 : 2);
+		for (int row = 0; row < h; row++)
+		{
+			int offset = row * w;
+			long total = 0L;
+			int samples = 0;
+			for (int column = 0; column < w; column += step)
+			{
+				total += pixels[offset + column];
+				samples++;
+			}
+			means[row] = (double)total / (double)Math.Max(1, samples);
+		}
+		return means;
+	}
+
+	private static bool HasEnoughStableContent(
+		(int Dh, double Score, int Inliers, int Structured, double Mean) candidate,
+		int contentTop,
+		int contentBottom)
+	{
+		int contentRows = contentBottom - contentTop;
+		int overlap = contentRows - Math.Abs(candidate.Dh);
+		int minimumStructured = Math.Max(4, overlap / 200);
+		int minimumInliers = Math.Max(3, overlap / 250);
+		double coverage = (double)candidate.Inliers / (double)Math.Max(1, contentRows);
+		bool enoughSparseEvidence = candidate.Inliers >= Math.Max(8, overlap / 200);
+		return overlap >= MinOverlapFor(contentRows)
+			&& candidate.Structured >= minimumStructured
+			&& candidate.Inliers >= minimumInliers
+			&& (coverage >= MinimumStableContentCoverage || enoughSparseEvidence);
+	}
+
+	private static bool HasComparableStableEvidence(
+		(int Dh, double Score, int Inliers, int Structured, double Mean) candidate,
+		(int Dh, double Score, int Inliers, int Structured, double Mean) best,
+		int contentTop,
+		int contentBottom)
+	{
+		double candidateRatio = (double)candidate.Inliers / (double)Math.Max(1, candidate.Structured);
+		double bestRatio = (double)best.Inliers / (double)Math.Max(1, best.Structured);
+		int contentRows = contentBottom - contentTop;
+		int candidateOverlap = Math.Max(1, contentRows - Math.Abs(candidate.Dh));
+		int bestOverlap = Math.Max(1, contentRows - Math.Abs(best.Dh));
+		double candidateDensity = (double)candidate.Inliers / (double)candidateOverlap;
+		double bestDensity = (double)best.Inliers / (double)bestOverlap;
+		return candidateRatio + 0.15 >= bestRatio
+			&& candidate.Inliers * 5 >= best.Inliers * 4
+			&& candidateDensity + 0.08 >= bestDensity;
+	}
+
+	private static (double Score, int Inliers, int Structured, double Mean) EvaluateStableContentCandidate(
+		byte[] prev,
+		byte[] next,
+		int w,
+		int h,
+		int dh,
+		int rowStep,
+		int columnStep,
+		bool[] prevStructure,
+		bool[] nextStructure,
+		int contentTop,
+		int contentBottom)
+	{
+		int shift = Math.Abs(dh);
+		int contentRows = contentBottom - contentTop;
+		int visibleRows = contentRows - shift;
+		if (contentRows <= 0 || visibleRows < MinOverlapFor(contentRows))
+		{
+			return (double.MaxValue, 0, 0, double.MaxValue);
+		}
+		int prevStart = ((dh >= 0) ? dh : 0);
+		int nextStart = ((dh < 0) ? shift : 0);
+		int structured = 0;
+		int inliers = 0;
+		double inlierTotal = 0.0;
+		for (int row = contentTop; row < contentBottom - shift; row += rowStep)
+		{
+			int prevRow = row + prevStart;
+			int nextRow = row + nextStart;
+			if (!prevStructure[prevRow] || !nextStructure[nextRow])
+			{
+				continue;
+			}
+			structured++;
+			int prevOffset = prevRow * w;
+			int nextOffset = nextRow * w;
+			long total = 0L;
+			int samples = 0;
+			for (int column = 0; column < w; column += columnStep)
+			{
+				total += Math.Abs(prev[prevOffset + column] - next[nextOffset + column]);
+				samples++;
+			}
+			if (samples == 0)
+			{
+				continue;
+			}
+			double rowDifference = (double)total / (double)samples;
+			if (rowDifference <= StableContentInlierCeiling)
+			{
+				inliers++;
+				inlierTotal += rowDifference;
+			}
+		}
+		if (structured == 0 || inliers == 0)
+		{
+			return (10.0 + StableContentInlierCeiling, inliers, structured, double.MaxValue);
+		}
+		double ratio = (double)inliers / (double)structured;
+		double coverage = (double)inliers / (double)contentRows;
+		double mean = inlierTotal / (double)inliers;
+		double score = (1.0 - coverage) * 10.0 + (1.0 - ratio) + Math.Min(mean, StableContentInlierCeiling);
+		return (score, inliers, structured, mean);
+	}
+
+	private static bool[] BuildStructureMask(byte[] pixels, int w, int h, int step)
+	{
+		bool[] mask = new bool[h];
+		for (int row = 0; row < h; row++)
+		{
+			mask[row] = RowHasStructure(pixels, w, row, step);
+		}
+		return mask;
+	}
+
+	private static int CountTrue(bool[] values)
+	{
+		int count = 0;
+		for (int i = 0; i < values.Length; i++)
+		{
+			if (values[i])
+			{
+				count++;
+			}
+		}
+		return count;
+	}
+
+	private static void SortStableCandidates(List<(int Dh, double Score)> candidates, int hint)
+	{
+		candidates.Sort(((int Dh, double Score) a, (int Dh, double Score) b) =>
+		{
+			int scoreOrder = a.Score.CompareTo(b.Score);
+			if (scoreOrder != 0)
+			{
+				return scoreOrder;
+			}
+			int aHint = ((hint == 0) ? Math.Abs(a.Dh) : Math.Abs(a.Dh - hint));
+			int bHint = ((hint == 0) ? Math.Abs(b.Dh) : Math.Abs(b.Dh - hint));
+			int hintOrder = aHint.CompareTo(bHint);
+			if (hintOrder != 0)
+			{
+				return hintOrder;
+			}
+			return Math.Abs(a.Dh).CompareTo(Math.Abs(b.Dh));
+		});
+	}
+
+	private static (bool Found, int Dh, double Score) Search(byte[] prev, byte[] next, int w, int h, int min, int max, bool[] moving, int hint)
+	{
+		List<int> shifts = new List<int>(max - min + 1);
+		for (int i = min; i <= max; i++)
+		{
+			if (Math.Abs(i) >= 4)
+			{
+				shifts.Add(i);
+			}
+		}
+		if (shifts.Count == 0)
+		{
+			return (Found: false, Dh: 0, Score: double.MaxValue);
+		}
+		double[] coarseScores = new double[shifts.Count];
+		Parallel.For(0, shifts.Count, delegate(int index)
+		{
+			coarseScores[index] = NormalizedSad(prev, next, w, h, shifts[index], 8, moving);
+		});
+		List<(int, double)> list = new List<(int, double)>(shifts.Count);
+		for (int i = 0; i < shifts.Count; i++)
+		{
+			list.Add((shifts[i], coarseScores[i]));
+		}
+		SortCoarse(list, hint);
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE search coarse {string.Join(",", list.Take(12).Select(item => $"{item.Item1}:{item.Item2:F2}"))}");
+		}
+		double num = list[0].Item2 + 0.5;
+		int middleCount = Math.Min(list.Count, CoarseRefineMax);
+		double[] middleScores = new double[middleCount];
+		Parallel.For(0, middleCount, delegate(int index)
+		{
+			middleScores[index] = NormalizedSad(prev, next, w, h, list[index].Item1, 4, moving);
+		});
+		for (int j = 0; j < middleCount; j++)
+		{
+			if (!(list[j].Item2 > num))
+			{
+				list[j] = (list[j].Item1, middleScores[j]);
+			}
+		}
+		SortCoarse(list, hint);
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE search middle {string.Join(",", list.Take(12).Select(item => $"{item.Item1}:{item.Item2:F2}"))}");
+		}
+		List<int> finalShifts = new List<int>(CoarseTopK * 5);
+		HashSet<int> finalShiftSet = new HashSet<int>();
+		foreach (var item2 in list.Take(CoarseTopK))
+		{
+			int item = item2.Item1;
+			int num4 = Math.Max(min, item - 2);
+			int num5 = Math.Min(max, item + 2);
+			for (int k = num4; k <= num5; k++)
+			{
+				if (Math.Abs(k) >= 4 && finalShiftSet.Add(k))
+				{
+					finalShifts.Add(k);
+				}
+			}
+		}
+		if (hint != 0
+			&& Math.Abs(hint) >= 4
+			&& hint >= min
+			&& hint <= max
+			&& finalShiftSet.Add(hint))
+		{
+			finalShifts.Add(hint);
+		}
+		double[] normalScores = new double[finalShifts.Count];
+		Parallel.For(0, finalShifts.Count, delegate(int index)
+		{
+			normalScores[index] = NormalizedSad(prev, next, w, h, finalShifts[index], 1, moving);
+		});
+		int normalIndex = SelectBestScoreIndex(finalShifts, normalScores, hint);
+		int normalDh = finalShifts[normalIndex];
+		double normalScore = normalScores[normalIndex];
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE search refined {string.Join(",", finalShifts.Select((shift, index) => (Shift: shift, Score: normalScores[index])).OrderBy(item => item.Score).Take(16).Select(item => $"{item.Shift}:{item.Score:F2}"))}");
+		}
+		double[]? robustScores = null;
+		int robustDh = 0;
+		double robustScore = double.MaxValue;
+		if (normalScore > 1.0)
+		{
+			robustScores = new double[finalShifts.Count];
+			Parallel.For(0, finalShifts.Count, delegate(int index)
+			{
+				robustScores[index] = RobustRowScore(prev, next, w, h, finalShifts[index], moving);
+			});
+			int robustIndex = SelectBestScoreIndex(finalShifts, robustScores, hint);
+			robustDh = finalShifts[robustIndex];
+			robustScore = robustScores[robustIndex];
+		}
+		bool useRobust = false;
+		if (robustScores != null && robustScore < double.MaxValue)
+		{
+			double normalCandidateRobust = RobustRowScore(prev, next, w, h, normalDh, moving);
+			bool sameCandidate = robustDh == normalDh;
+			bool robustWins = sameCandidate
+				? normalScore > 10.0 && robustScore <= 10.0
+				: robustScore + 2.0 < normalCandidateRobust;
+			if (robustWins)
+			{
+				int competing = 0;
+				bool hinted = false;
+				for (int m = 0; m < finalShifts.Count; m++)
+				{
+					if (!(robustScores[m] > robustScore + 0.5))
+					{
+						if (hint != 0 && Math.Abs(finalShifts[m] - hint) <= 2)
+						{
+							hinted = true;
+						}
+						if (Math.Abs(finalShifts[m] - robustDh) > 2)
+						{
+							competing++;
+						}
+					}
+				}
+				useRobust = competing == 0 || hinted;
+			}
+		}
+		int num2 = useRobust ? robustDh : normalDh;
+		double num3 = useRobust ? robustScore : normalScore;
+		List<(int, double)> list2 = new List<(int, double)>(finalShifts.Count);
+		for (int n = 0; n < finalShifts.Count; n++)
+		{
+			list2.Add((finalShifts[n], useRobust ? robustScores![n] : normalScores[n]));
+		}
+		int num7 = 0;
+		bool flag = false;
+		foreach (var item3 in list2)
+		{
+			var (num8, _) = item3;
+			if (!(item3.Item2 > num3 + SearchAmbiguityMargin))
+			{
+				if (hint != 0 && Math.Abs(num8 - hint) <= 2)
+				{
+					flag = true;
+				}
+				if (Math.Abs(num8 - num2) > 2)
+				{
+					num7++;
+				}
+			}
+		}
+		if (num7 > 0 && !flag)
+		{
+			return (Found: false, Dh: num2, Score: num3);
+		}
+		if (num3 > 6.0)
+		{
+			double num9 = useRobust
+				? RobustRowScore(prev, next, w, h, num2 - 1, moving)
+				: NormalizedSad(prev, next, w, h, num2 - 1, 4, moving);
+			double num10 = useRobust
+				? RobustRowScore(prev, next, w, h, num2 + 1, moving)
+				: NormalizedSad(prev, next, w, h, num2 + 1, 4, moving);
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE search peak dh={num2} score={num3:F2} neighbors={num9:F2}/{num10:F2}");
+			}
+			if (num9 < num3 * 2.0 || num10 < num3 * 2.0 || num9 - num3 < 1.0 || num10 - num3 < 1.0)
+			{
+				return (Found: false, Dh: num2, Score: num3);
+			}
+		}
+		return (Found: true, Dh: num2, Score: num3);
+	}
+
+	private static int SelectBestScoreIndex(List<int> shifts, double[] scores, int hint)
+	{
+		int bestIndex = 0;
+		for (int index = 1; index < scores.Length; index++)
+		{
+			if (scores[index] < scores[bestIndex])
+			{
+				bestIndex = index;
+			}
+		}
+		if (hint == 0)
+		{
+			return bestIndex;
+		}
+		int hintIndex = shifts.IndexOf(hint);
+		if (hintIndex >= 0
+			&& scores[hintIndex] < double.MaxValue
+			&& scores[hintIndex] <= scores[bestIndex] + HintTieScoreMargin)
+		{
+			return hintIndex;
+		}
+		return bestIndex;
+	}
+
+	private static void SortCoarse(List<(int Dh, double Score)> coarse, int hint)
+	{
+		coarse.Sort(((int Dh, double Score) a, (int Dh, double Score) b) => SortKey(a, hint).CompareTo(SortKey(b, hint)));
+	}
+
+	private static double SortKey((int Dh, double Score) candidate, int hint)
+	{
+		int val = ((hint == 0) ? Math.Abs(candidate.Dh) : Math.Abs(candidate.Dh - hint));
+		return candidate.Score + 0.001 * (double)Math.Min(val, 1000);
+	}
+
+	private static double RobustRowScore(byte[] prev, byte[] next, int w, int h, int dh, bool[]? moving)
+	{
+		int shift = Math.Abs(dh);
+		int overlap = h - shift;
+		if (overlap < MinOverlapFor(h))
+		{
+			return double.MaxValue;
+		}
+		int prevStart = ((dh >= 0) ? dh : 0);
+		int nextStart = ((dh < 0) ? shift : 0);
+		List<double> rowScores = new List<double>(overlap);
+		const int horizontalStep = 4;
+		for (int i = 0; i < overlap; i++)
+		{
+			if (moving != null && !(moving[i + prevStart] && moving[i + nextStart]))
+			{
+				continue;
+			}
+			int prevRow = (i + prevStart) * w;
+			int nextRow = (i + nextStart) * w;
+			long total = 0L;
+			int samples = 0;
+			for (int column = 0; column < w; column += horizontalStep)
+			{
+				total += Math.Abs(prev[prevRow + column] - next[nextRow + column]);
+				samples++;
+			}
+			if (samples > 0)
+			{
+				rowScores.Add((double)total / (double)samples);
+			}
+		}
+		int minimumRows = Math.Max(16, overlap / 24);
+		if (rowScores.Count < minimumRows)
+		{
+			return double.MaxValue;
+		}
+		rowScores.Sort();
+		int kept = Math.Max(1, (int)Math.Ceiling((double)rowScores.Count * 0.65));
+		double percentile = rowScores[kept - 1];
+		double sum = 0.0;
+		for (int i = 0; i < kept; i++)
+		{
+			sum += rowScores[i];
+		}
+		return percentile * 0.75 + (sum / (double)kept) * 0.25;
+	}
+
+	private static double NormalizedSad(byte[] prev, byte[] next, int w, int h, int dh, int step, bool[]? moving)
+	{
+		int num = Math.Abs(dh);
+		int num2 = h - num;
+		if (num2 < MinOverlapFor(h))
+		{
+			return double.MaxValue;
+		}
+		int num3 = ((dh >= 0) ? dh : 0);
+		int num4 = ((dh < 0) ? num : 0);
+		long num5 = 0L;
+		long num6 = 0L;
+		for (int i = 0; i < num2; i += step)
+		{
+			if (moving == null || (moving[i + num3] && moving[i + num4]))
+			{
+				int num7 = (i + num3) * w;
+				int num8 = (i + num4) * w;
+				for (int j = 0; j < w; j += step)
+				{
+					num5 += Math.Abs(prev[num7 + j] - next[num8 + j]);
+					num6++;
+				}
+			}
+		}
+		if (num6 != 0L)
+		{
+			return (double)num5 / (double)num6;
+		}
+		return double.MaxValue;
+	}
+}

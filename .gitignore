@@ -1,15 +1,20 @@
-# 构建产物
+# Build output
 bin/
 obj/
+dist/
 publish/
 
-# 运行时生成
+# Runtime files
 diag.log
 LongShot-startup.log
 captures/
 hotkey.json
+hotkey.json.bak
+settings.json
+settings.json.bak
+_logprobe.txt
 
-# 自检产生的临时图
+# Test artifacts
 *-preview.png
 align-fullscreen.png
 pathtest.png
@@ -18,12 +23,7 @@ pathtest.png
 .vs/
 *.user
 
-# 发布压缩包走 Release 附件，不进仓库
+# Release archives are uploaded as GitHub Release assets, not committed
 *.zip
 *.sha256
-
-# 解压出来试用的目录（里面是一个 49MB 的 exe，别提交）
 LongShot-v*/
-
-# 修配准那次留下的一次性验证脚本与产物（里面有用户截图，不进公开仓库）
-_analysis/
