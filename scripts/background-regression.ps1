@@ -29,8 +29,8 @@ try {
         $tempFiles.Add($errorFile)
         $process = Start-Process -FilePath $exe -ArgumentList $mode -WindowStyle Hidden -PassThru -Wait `
             -RedirectStandardOutput $outputFile -RedirectStandardError $errorFile
-        $message = [IO.File]::ReadAllText($outputFile, [Text.Encoding]::GetEncoding(936))
-        $errorText = [IO.File]::ReadAllText($errorFile, [Text.Encoding]::GetEncoding(936))
+        $message = [IO.File]::ReadAllText($outputFile, [Text.Encoding]::UTF8)
+        $errorText = [IO.File]::ReadAllText($errorFile, [Text.Encoding]::UTF8)
         if ($process.ExitCode -ne 0) {
             $failed.Add($mode)
             Write-Output "FAIL $mode (exit $($process.ExitCode))"

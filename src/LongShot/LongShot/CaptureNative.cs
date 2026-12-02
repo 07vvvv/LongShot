@@ -113,6 +113,18 @@ internal static class CaptureNative
 		return delta != 0;
 	}
 
+	public static bool TryGetMouseScreenPoint(nint lParam, out Point point)
+	{
+		point = default;
+		if (lParam == IntPtr.Zero)
+		{
+			return false;
+		}
+		MsllHookStruct data = Marshal.PtrToStructure<MsllHookStruct>(lParam);
+		point = data.Pt;
+		return true;
+	}
+
 	public static bool TryPostMouseWheel(Point screenPoint, int delta)
 	{
 		if (delta == 0)

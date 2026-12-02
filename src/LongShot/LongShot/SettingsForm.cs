@@ -147,6 +147,8 @@ public sealed class SettingsForm : HotkeyHostForm
 
 	private bool _buildingPage;
 
+	private bool _minimumSizeApplied;
+
 	private int _selectedPage;
 
 	[DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -168,6 +170,9 @@ public sealed class SettingsForm : HotkeyHostForm
 	internal int PageCountForTest => _pages.Length;
 
 	internal string SelectedPageNameForTest => _segments.SelectedIndex == 0 ? "通用" : "高级";
+
+	internal bool CurrentPageHasScrollbarsForTest => _pages[_selectedPage] is ScrollableControl page
+		&& (page.HorizontalScroll.Visible || page.VerticalScroll.Visible);
 
 	internal void BuildAllTabsForTest()
 	{
@@ -288,17 +293,7 @@ public sealed class SettingsForm : HotkeyHostForm
 		_btnCaptureNow.Size = new Size(76, 34);
 		_btnCaptureNow.Location = new Point(footer.Width - 192, 15);
 		_btnCaptureNow.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-		_btnCaptureNow.Click += (object? _, EventArgs _) =>
-		{
-			if (Hotkeys?.Current != null)
-			{
-				OnHotkeyPressed(Hotkeys.Current);
-			}
-			else
-			{
-				SetStatus("尚未设置热键", StatusKind.Warn);
-			}
-		};
+		_btnCaptureNow.Click += (object? _, EventArgs _) => StartCapture();
 		footer.Controls.Add(footerLine);
 		footer.Controls.Add(_lblStatus);
 		footer.Controls.Add(_btnCaptureNow);
@@ -689,7 +684,7 @@ public sealed class SettingsForm : HotkeyHostForm
 			prefixShell,
 			CreateFieldLabel("质量"),
 			qualityShell,
-			CreateFieldLabel("上限"),
+			CreateFieldLabel("上限 MP"),
 			pixelsShell
 		});
 		return row;
@@ -950,7 +945,7 @@ public sealed class SettingsForm : HotkeyHostForm
 		}
 		try
 		{
-			Process.Start(new ProcessStartInfo("explorer.exe", "\"" + folder + "\"")
+			Process.Start(new ProcessStartInfo(folder)
 			{
 				UseShellExecute = true
 			});
@@ -1025,18 +1020,7 @@ public sealed class SettingsForm : HotkeyHostForm
 			return;
 		}
 		_mnuCapture.Text = "开始截图";
-		_mnuCapture.Click += (object? _, EventArgs _) =>
-		{
-			if (Hotkeys?.Current != null)
-			{
-				OnHotkeyPressed(Hotkeys.Current);
-			}
-			else
-			{
-				ShowSettingsFromTray();
-				SetStatus("尚未设置热键", StatusKind.Warn);
-			}
-		};
+		_mnuCapture.Click += (object? _, EventArgs _) => StartCapture();
 		_mnuPause.Text = "暂停热键";
 		_mnuPause.Click += (object? _, EventArgs _) => TogglePauseHotkey();
 		_mnuOpenLast.Text = "打开上次图片";
@@ -1125,18 +1109,7 @@ public sealed class SettingsForm : HotkeyHostForm
 		{
 			return;
 		}
-		if (!Visible)
-		{
-			Show();
-		}
-		if (WindowState == FormWindowState.Minimized)
-		{
-			WindowState = FormWindowState.Normal;
-		}
-		Show();
-		Activate();
-		SetForegroundWindow(Handle);
-		FlashWindow(Handle, invert: true);
+		EnsureOnScreen();
 	}
 
 	private void ShowTrayHint(string message)
@@ -1212,6 +1185,15 @@ public sealed class SettingsForm : HotkeyHostForm
 			return;
 		}
 		EnsureOnScreen();
+		if (!_minimumSizeApplied)
+		{
+			Size minimumSize = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size;
+			if (minimumSize.Width > 0 && minimumSize.Height > 0)
+			{
+				MinimumSize = minimumSize;
+			}
+			_minimumSizeApplied = true;
+		}
 		ActiveControl = null;
 		StartLog.Write("设置界面显示，进程启动以来 " + StartLog.SinceProcessStart());
 #if DEBUG
@@ -1267,6 +1249,23 @@ public sealed class SettingsForm : HotkeyHostForm
 		{
 			WindowState = FormWindowState.Normal;
 		}
+		Rectangle reachabilityBounds = WindowState == FormWindowState.Maximized ? RestoreBounds : Bounds;
+		Rectangle[] workingAreas = new Rectangle[Screen.AllScreens.Length];
+		for (int index = 0; index < workingAreas.Length; index++)
+		{
+			workingAreas[index] = Screen.AllScreens[index].WorkingArea;
+		}
+		if (!IsReachableOnWorkingAreas(reachabilityBounds, workingAreas))
+		{
+			if (WindowState == FormWindowState.Maximized)
+			{
+				WindowState = FormWindowState.Normal;
+			}
+			Rectangle workingArea = Screen.PrimaryScreen?.WorkingArea ?? SystemInformation.VirtualScreen;
+			Location = new Point(
+				workingArea.Left + Math.Max(0, (workingArea.Width - Width) / 2),
+				workingArea.Top + Math.Max(0, (workingArea.Height - Height) / 2));
+		}
 		if (!Visible)
 		{
 			Show();
@@ -1276,6 +1275,19 @@ public sealed class SettingsForm : HotkeyHostForm
 		{
 			FlashWindow(Handle, invert: true);
 		}
+	}
+
+	internal static bool IsReachableOnWorkingAreas(Rectangle windowBounds, Rectangle[] workingAreas)
+	{
+		foreach (Rectangle workingArea in workingAreas)
+		{
+			Rectangle visible = Rectangle.Intersect(windowBounds, workingArea);
+			if (visible.Width >= 48 && visible.Height >= 32)
+			{
+				return true;
+			}
+		}
+		return false;
 	}
 
 	[DllImport("user32.dll")]
@@ -1355,7 +1367,7 @@ public sealed class SettingsForm : HotkeyHostForm
 		UpdateTrayState();
 	}
 
-	private void OnHotkeyPressed(HotkeySpec spec)
+	private void OnHotkeyPressed(HotkeySpec _)
 	{
 #if DEBUG
 		if (SuppressHotkeyRegistrationForTest)
@@ -1363,6 +1375,11 @@ public sealed class SettingsForm : HotkeyHostForm
 			return;
 		}
 #endif
+		StartCapture();
+	}
+
+	private void StartCapture()
+	{
 		RegionSelectorForm? capture = _capture;
 		if (capture != null && !capture.IsDisposed)
 		{
@@ -1416,7 +1433,7 @@ public sealed class SettingsForm : HotkeyHostForm
 			SetStatus(details + "。", result.Message == null && !result.LimitReached ? StatusKind.Ok : StatusKind.Warn);
 			if (_settings.ShowTrayNotifications)
 			{
-				_trayIcon.ShowBalloonTip(2200, result.LimitReached ? "LongShot：已导出部分长图" : "LongShot 截图完成", details, result.Message == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
+				_trayIcon.ShowBalloonTip(2200, "LongShot 截图完成", details, result.Message == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
 			}
 		}
 		else if (result.Status == CaptureResultStatus.Cancelled)

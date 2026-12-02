@@ -25,7 +25,11 @@ internal static class HeadlessCaptureTestRunner
 		RunCase("快速滚动 + 延迟绘制", DeferredPaint, ref passed, ref failed);
 		RunCase("目标忽略滚轮", IgnoredWheel, ref passed, ref failed);
 		RunCase("滚轮投递失败", DeliveryFailure, ref passed, ref failed);
+		RunCase("滚轮回放异常失败闭合", PumpExceptionFailsClosed, ref passed, ref failed);
 		RunCase("尺寸上限失败闭合", RowLimitFailsClosed, ref passed, ref failed);
+		RunCase("截图区域变化失败闭合", GeometryChangeFailsClosed, ref passed, ref failed);
+		RunCase("结束前确认最终画面", FinalSettleBeforeFinish, ref passed, ref failed);
+		RunCase("结果回调异常不影响关闭", ResultHandlerFailureIsolated, ref passed, ref failed);
 		Console.WriteLine($"\n结果：{passed} PASS，{failed} FAIL");
 		Environment.ExitCode = failed == 0 ? 0 : 1;
 	}
@@ -146,6 +150,24 @@ internal static class HeadlessCaptureTestRunner
 		return (pass, $"尝试 {attempted} 次，未继续抓帧，提示=“{message}”");
 	}
 
+	private static (bool Pass, string Detail) PumpExceptionFailsClosed()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 12101);
+		using RegionSelectorForm form = CreateHeadlessForm(
+			() => page.Slice(0, Height),
+			(_, _) => true);
+		form.SuppressOutputForTest = true;
+		form.WheelInjectorForTest = _ => throw new InvalidOperationException("模拟回放异常");
+		form.QueueWheelForTest(PassMark);
+		Pump(form);
+		string message = form.IncompleteMessageForTest ?? string.Empty;
+		bool pass = !form.IsCapturing
+			&& form.RowsForTest == Height
+			&& form.IncompleteForTest
+			&& message.Contains("无法确认页面内容是否完整", StringComparison.Ordinal);
+		return (pass, $"回放抛出异常后未导出，累计 {form.RowsForTest} 行，提示=“{message}”");
+	}
+
 	private static (bool Pass, string Detail) RowLimitFailsClosed()
 	{
 		const int width = 1000;
@@ -174,6 +196,82 @@ internal static class HeadlessCaptureTestRunner
 			&& !result.Saved
 			&& result.LimitReached;
 		return (pass, $"投递 {target.Posted} 格，{form.RowsForTest} 行，结果={result?.Status.ToString() ?? "null"}，已保存={result?.Saved}");
+	}
+
+	private static (bool Pass, string Detail) FinalSettleBeforeFinish()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 18101);
+		int pageTop = 0;
+		using RegionSelectorForm form = CreateHeadlessForm(
+			() => page.Slice(pageTop, Height),
+			(_, _) => true);
+		form.SuppressOutputForTest = true;
+		pageTop = 37;
+		form.FinishCapture();
+		SynchronizationContext? previous = SynchronizationContext.Current;
+		SynchronizationContext.SetSynchronizationContext(null);
+		try
+		{
+			form.PumpWheelQueueForTestAsync().GetAwaiter().GetResult();
+		}
+		finally
+		{
+			SynchronizationContext.SetSynchronizationContext(previous);
+		}
+		int expectedRows = Height + pageTop;
+		bool pass = form.RowsForTest == expectedRows
+			&& form.CursorForTest == pageTop
+			&& !form.IncompleteForTest
+			&& !form.GapDetectedForTest;
+		return (pass, $"完成时自动补抓最终位移 {form.CursorForTest} 行，累计 {form.RowsForTest}/{expectedRows} 行");
+	}
+
+	private static (bool Pass, string Detail) GeometryChangeFailsClosed()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 16101);
+		int reads = 0;
+		using RegionSelectorForm form = CreateHeadlessForm(
+			() =>
+			{
+				reads++;
+				return reads == 1
+					? page.Slice(0, Height)
+					: CreateBlankFrame(Width + 4, Height);
+			},
+			(_, _) => true);
+		form.SuppressOutputForTest = true;
+		form.QueueWheelForTest(PassMark);
+		Pump(form);
+		string message = form.IncompleteMessageForTest ?? string.Empty;
+		bool pass = reads >= 2
+			&& form.RowsForTest == Height
+			&& form.IncompleteForTest
+			&& message.Contains("尺寸", StringComparison.Ordinal);
+		return (pass, $"抓取 {reads} 帧，累计 {form.RowsForTest} 行，未保存，提示=“{message}”");
+	}
+
+	private static ScreenFrame CreateBlankFrame(int width, int height)
+	{
+		return new ScreenFrame
+		{
+			Width = width,
+			Height = height,
+			Pixels = new int[width * height],
+			Gray = new byte[width * height]
+		};
+	}
+
+	private static (bool Pass, string Detail) ResultHandlerFailureIsolated()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 19101);
+		using RegionSelectorForm form = CreateHeadlessForm(
+			() => page.Slice(0, Height),
+			(_, _) => true);
+		form.SuppressOutputForTest = true;
+		form.CaptureFinished += (_, _) => throw new InvalidOperationException("模拟结果回调异常");
+		form.CancelCaptureForTest();
+		bool pass = !form.IsCapturing && form.WheelQueueCountForTest == 0;
+		return (pass, $"结果回调抛出异常后仍完成取消，抓取中={form.IsCapturing}，队列={form.WheelQueueCountForTest}");
 	}
 
 	private static RegionSelectorForm CreateHeadlessForm(

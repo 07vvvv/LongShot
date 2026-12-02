@@ -24,6 +24,10 @@ public sealed class ScrollAccumulator
 
 	private bool _trimApplied;
 
+	private int _sourceWidth;
+
+	private int _sourceHeight;
+
 	private const int MaxRowsHardLimit = 60000;
 
 	public int Width { get; private set; }
@@ -48,6 +52,8 @@ public sealed class ScrollAccumulator
 
 	public bool GapDetected { get; private set; }
 
+	public bool GeometryChanged { get; private set; }
+
 	public int MissingRows { get; private set; }
 
 	private long RowLimit => Math.Min(MaxRowsHardLimit, Math.Max(1000L, _maxPixels / (long)Math.Max(1, Width)));
@@ -65,14 +71,26 @@ public sealed class ScrollAccumulator
 
 	public void AddFirstFrame(ScreenFrame frame)
 	{
+		if (frame.Width <= 0 || frame.Height <= 0)
+		{
+			throw new ArgumentException("首帧尺寸无效。", nameof(frame));
+		}
+		if (frame.Pixels.Length != (long)frame.Width * frame.Height)
+		{
+			throw new ArgumentException("首帧像素数据长度与尺寸不一致。", nameof(frame));
+		}
 		if ((long)frame.Width * (long)frame.Height > _maxPixels)
 		{
 			LimitReached = true;
 			throw new InvalidOperationException("首帧超过像素上限。");
 		}
+		_headBlocks.Clear();
+		_tailBlocks.Clear();
 		_first = frame.Pixels;
 		Width = frame.Width;
 		Height = frame.Height;
+		_sourceWidth = frame.Width;
+		_sourceHeight = frame.Height;
 		int num = (MaxCursor = 0);
 		int cursor = (MinCursor = num);
 		Cursor = cursor;
@@ -82,6 +100,8 @@ public sealed class ScrollAccumulator
 		_fixedTop = 0;
 		_fixedBottom = 0;
 		GapDetected = false;
+		GeometryChanged = false;
+		LimitReached = false;
 		MissingRows = 0;
 		OverlapLost = false;
 	}
@@ -100,6 +120,18 @@ public sealed class ScrollAccumulator
 		}
 		if (GapDetected)
 		{
+			return false;
+		}
+		if (frame.Width != _sourceWidth || frame.Height != _sourceHeight)
+		{
+			GeometryChanged = true;
+			MarkIncomplete();
+			return false;
+		}
+		if (frame.Pixels.Length != (long)frame.Width * frame.Height)
+		{
+			GeometryChanged = true;
+			MarkIncomplete();
 			return false;
 		}
 		if (dh == 0)
@@ -221,6 +253,8 @@ public sealed class ScrollAccumulator
 		_first = Array.Empty<int>();
 		Width = 0;
 		Height = 0;
+		_sourceWidth = 0;
+		_sourceHeight = 0;
 		Cursor = 0;
 		MinCursor = 0;
 		MaxCursor = 0;
@@ -229,6 +263,7 @@ public sealed class ScrollAccumulator
 		LimitReached = false;
 		OverlapLost = false;
 		GapDetected = false;
+		GeometryChanged = false;
 		MissingRows = 0;
 		_trimApplied = false;
 		_fixedTop = 0;
@@ -240,6 +275,23 @@ public sealed class ScrollAccumulator
 		if (!HasContent || Rows <= 0)
 		{
 			throw new InvalidOperationException("还没有任何内容");
+		}
+		if (Width <= 0 || Height <= 0 || _first.Length != (long)Width * Height)
+		{
+			throw new InvalidOperationException("拼接数据尺寸不一致，本次未导出。");
+		}
+		long storedRows = Height;
+		foreach (int[] block in _headBlocks)
+		{
+			ValidateBlock(block);
+		}
+		foreach (int[] block in _tailBlocks)
+		{
+			ValidateBlock(block);
+		}
+		if (storedRows != Rows)
+		{
+			throw new InvalidOperationException("拼接数据行数不一致，本次未导出。");
 		}
 		Bitmap bitmap = new Bitmap(Width, Rows, PixelFormat.Format32bppArgb);
 		BitmapData bitmapData = bitmap.LockBits(new Rectangle(0, 0, Width, Rows), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
@@ -261,6 +313,15 @@ public sealed class ScrollAccumulator
 			bitmap.UnlockBits(bitmapData);
 		}
 		return bitmap;
+
+		void ValidateBlock(int[] block)
+		{
+			if (block.Length == 0 || block.Length % Width != 0)
+			{
+				throw new InvalidOperationException("拼接数据块尺寸不一致，本次未导出。");
+			}
+			storedRows += block.Length / Width;
+		}
 	}
 
 	private void WriteBlock(BitmapData data, int[] block, ref int y)

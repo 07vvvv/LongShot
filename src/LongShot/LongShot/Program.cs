@@ -129,10 +129,7 @@ internal static class Program
 		catch (Exception ex)
 		{
 			StartLog.Write($"!!! 界面初始化失败，程序无法启动：{ex}");
-			if (diagnostic)
-			{
-				Environment.ExitCode = 1;
-			}
+			Environment.ExitCode = 1;
 			ReportCrash(new InvalidOperationException("程序启动失败：界面初始化没能完成。\n\n详细信息已记录到：\n" + StartLog.FilePath + "\n\n若用的是单文件绿色版，通常是临时目录不可写或被杀毒软件拦截了解压——把程序换个目录（例如 D 盘）再试。", ex), uiThread: true);
 			return;
 		}
@@ -214,7 +211,18 @@ internal static class Program
 			return;
 		}
 #endif
-		Application.Run(new SettingsForm());
+		try
+		{
+			Application.Run(new SettingsForm());
+		}
+		catch (Exception ex)
+		{
+			Environment.ExitCode = 1;
+			StartLog.Write("!!! 设置主窗口运行失败：" + ex);
+			ReportCrash(new InvalidOperationException(
+				"程序无法继续运行。详细信息已记录到：\n" + StartLog.FilePath,
+				ex), uiThread: true);
+		}
 	}
 
 	private static bool IsClassicRequest(string[] args)

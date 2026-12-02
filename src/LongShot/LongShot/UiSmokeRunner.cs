@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
 
@@ -33,13 +34,23 @@ internal static class UiSmokeRunner
 			bool advancedSelected = form.SelectedPageNameForTest == "高级";
 			form.SelectPageForTest(0);
 			bool returnedToCommon = form.SelectedPageNameForTest == "通用";
+			Rectangle[] workingAreas =
+			{
+				new Rectangle(0, 0, 1920, 1080),
+				new Rectangle(-1920, 0, 1920, 1080)
+			};
+			bool offscreenDetected = !SettingsForm.IsReachableOnWorkingAreas(new Rectangle(-10000, -10000, 660, 440), workingAreas);
+			bool onscreenAccepted = SettingsForm.IsReachableOnWorkingAreas(new Rectangle(100, 100, 660, 440), workingAreas);
 			Console.WriteLine(compact
 				? "  PASS：设置界面已精简为“通用 / 高级”两个页面。"
 				: $"  FAIL：设置页面数量异常：{form.PageCountForTest}");
 			Console.WriteLine((advancedSelected && returnedToCommon)
 				? "  PASS：通用页与高级页可正常切换并返回顶部。"
 				: $"  FAIL：页面切换异常（高级={advancedSelected}，返回通用={returnedToCommon}）。");
-			ok = compact && advancedSelected && returnedToCommon;
+			Console.WriteLine((offscreenDetected && onscreenAccepted)
+				? "  PASS：设置窗口离开所有显示器时会被识别并可重新居中。"
+				: $"  FAIL：显示器可见性判断异常（离屏={offscreenDetected}，屏内={onscreenAccepted}）。");
+			ok = compact && advancedSelected && returnedToCommon && offscreenDetected && onscreenAccepted;
 		}
 		catch (Exception ex)
 		{

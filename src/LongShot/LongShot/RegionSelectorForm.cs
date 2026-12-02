@@ -79,6 +79,8 @@ public sealed class RegionSelectorForm : Form
 
 	private const string IncompleteOnLimit = "已达长图尺寸上限，继续滚动会丢失后续内容；本次未保存长图。请提高上限、缩小选区或分段截图后重试。";
 
+	private const string IncompleteOnGeometry = "截图区域尺寸在抓取过程中发生变化，无法保证拼接内容完整；本次未保存长图，请重新框选后重试。";
+
 	private static readonly Color Line = Color.FromArgb(234, 234, 234);
 
 	private readonly AppSettings _settings;
@@ -110,6 +112,8 @@ public sealed class RegionSelectorForm : Form
 	private bool _finishAfterWheelQueue;
 
 	private bool _wheelPumpRunning;
+
+	private bool _finishSettlementVerified;
 
 	private bool _wheelDeliveryFailureLogged;
 
@@ -505,6 +509,11 @@ public sealed class RegionSelectorForm : Form
 			}
 			if (_capturing)
 			{
+				if ((message == CaptureNative.WmLeftButtonDown || message == CaptureNative.WmRightButtonDown)
+					&& ShouldRoutePointerToHud(_hud is { Visible: true }, _hud?.Bounds ?? Rectangle.Empty, lParam))
+				{
+					return CaptureNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+				}
 				if (_finishAfterWheelQueue)
 				{
 					return new IntPtr(1);
@@ -527,6 +536,15 @@ public sealed class RegionSelectorForm : Form
 			}
 		}
 		return CaptureNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+	}
+
+	internal static bool ShouldRoutePointerToHud(bool hudVisible, Rectangle hudBounds, nint mouseHookData)
+	{
+		if (!hudVisible || hudBounds.IsEmpty || !CaptureNative.TryGetMouseScreenPoint(mouseHookData, out Point point))
+		{
+			return false;
+		}
+		return hudBounds.Contains(point);
 	}
 
 	private void QueueWheelPump()
@@ -554,6 +572,7 @@ public sealed class RegionSelectorForm : Form
 		_finishAfterWheelQueue = false;
 		_wheelPumpRunning = false;
 		_wheelDeliveryFailureLogged = false;
+		_finishSettlementVerified = false;
 	}
 
 	private bool IsWheelPumpActive(int runId)
@@ -785,6 +804,10 @@ public sealed class RegionSelectorForm : Form
 		catch (Exception ex)
 		{
 			StartLog.Write("排队滚动回放失败：" + ex.GetType().Name + " " + ex.Message);
+			if (_capturing && _incompleteMessage == null && runId == _wheelPumpRunId)
+			{
+				AbortForIncomplete(IncompleteOnCaptureFailure);
+			}
 		}
 		finally
 		{
@@ -805,6 +828,7 @@ public sealed class RegionSelectorForm : Form
 		if (_finishAfterWheelQueue)
 		{
 			_finishAfterWheelQueue = false;
+			_finishSettlementVerified = true;
 			FinishCapture();
 			return;
 		}
@@ -959,6 +983,10 @@ public sealed class RegionSelectorForm : Form
 			{
 				return (Frame: null, Alignment: default);
 			}
+			if (AbortIfFrameGeometryChanged(sample))
+			{
+				return (Frame: null, Alignment: default);
+			}
 			FrameAlignment alignment = await EstimateAlignmentAsync(sample);
 			if (!IsWheelPumpActive(runId))
 			{
@@ -1101,6 +1129,10 @@ public sealed class RegionSelectorForm : Form
 			{
 				return (Frame: null, Outcome: SettledFrameOutcome.Interrupted);
 			}
+			if (AbortIfFrameGeometryChanged(sample))
+			{
+				return (Frame: null, Outcome: SettledFrameOutcome.Interrupted);
+			}
 			bool nearlyStatic = false;
 			if (previousSample != null)
 			{
@@ -1234,6 +1266,10 @@ public sealed class RegionSelectorForm : Form
 		{
 			return AddFirstFrame(screenFrame);
 		}
+		if (AbortIfFrameGeometryChanged(screenFrame))
+		{
+			return false;
+		}
 		FrameAlignment alignment = EstimateAlignment(screenFrame);
 		if (!alignment.Aligned)
 		{
@@ -1248,6 +1284,10 @@ public sealed class RegionSelectorForm : Form
 		if (_previous == null)
 		{
 			return AddFirstFrame(screenFrame);
+		}
+		if (AbortIfFrameGeometryChanged(screenFrame))
+		{
+			return false;
 		}
 		FrameAlignment alignment = await EstimateAlignmentAsync(screenFrame);
 		if (!IsWheelPumpActive(runId))
@@ -1268,6 +1308,17 @@ public sealed class RegionSelectorForm : Form
 		_previous = screenFrame;
 		_first = screenFrame;
 		UpdateHud();
+		return true;
+	}
+
+	private bool AbortIfFrameGeometryChanged(ScreenFrame screenFrame)
+	{
+		if (_previous == null
+			|| (screenFrame.Width == _previous.Width && screenFrame.Height == _previous.Height))
+		{
+			return false;
+		}
+		AbortForIncomplete(IncompleteOnGeometry);
 		return true;
 	}
 
@@ -1350,6 +1401,12 @@ public sealed class RegionSelectorForm : Form
 		}
 		_missStreak = 0;
 		bool pushed = _accumulator.Push(screenFrame, dh, fixedTop, fixedBottom);
+		if (_accumulator.GeometryChanged)
+		{
+			_skipped++;
+			AbortForIncomplete(IncompleteOnGeometry);
+			return false;
+		}
 		if (_accumulator.LimitReached)
 		{
 			_skipped++;
@@ -1500,6 +1557,20 @@ public sealed class RegionSelectorForm : Form
 			}
 			return;
 		}
+		if (_capturing
+			&& _missStreak == 0
+			&& _incompleteMessage == null
+			&& !_accumulator.GapDetected
+			&& !_accumulator.LimitReached
+			&& !_finishSettlementVerified)
+		{
+			_finishAfterWheelQueue = true;
+			_timer.Stop();
+			_hud?.SetTitle("正在确认最终画面…");
+			QueueWheelPump();
+			return;
+		}
+		_finishSettlementVerified = false;
 		_finishStarted = true;
 		ResetWheelQueueState();
 		UninstallMouseHook();
@@ -1621,7 +1692,14 @@ public sealed class RegionSelectorForm : Form
 			return;
 		}
 		_resultRaised = true;
-		CaptureFinished?.Invoke(this, result);
+		try
+		{
+			CaptureFinished?.Invoke(this, result);
+		}
+		catch (Exception ex)
+		{
+			StartLog.Write("处理截图结果时发生异常：" + ex);
+		}
 	}
 
 	protected override void OnKeyDown(KeyEventArgs e)

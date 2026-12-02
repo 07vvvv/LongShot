@@ -50,6 +50,23 @@ internal static class UiShotRunner
 			Application.DoEvents();
 			form.PerformLayout();
 			SaveForm(form, "ui-preview.png");
+			Size normalSize = form.Size;
+			form.Size = form.MinimumSize;
+			for (int page = 0; page < form.PageCountForTest; page++)
+			{
+				form.SelectPageForTest(page);
+				Application.DoEvents();
+				form.PerformLayout();
+				if (form.CurrentPageHasScrollbarsForTest)
+				{
+					throw new InvalidOperationException($"最小窗口下第 {page + 1} 页出现滚动条。");
+				}
+				SaveForm(form, "ui-minimum-" + page + ".png");
+			}
+			form.SelectPageForTest(0);
+			form.Size = normalSize;
+			Application.DoEvents();
+			form.PerformLayout();
 			for (int page = 1; page < form.PageCountForTest; page++)
 			{
 				form.SelectPageForTest(page);

@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace LongShot;
@@ -85,6 +86,22 @@ internal static class DataTestRunner
 			}
 			Report("大数组分配前的像素上限校验", rejected);
 			if (rejected)
+			{
+				passed++;
+			}
+
+			total++;
+			bool geometryGuard = CheckScrollGeometryGuard();
+			Report("截图尺寸变化时拒绝拼接", geometryGuard);
+			if (geometryGuard)
+			{
+				passed++;
+			}
+
+			total++;
+			bool hudClickRouting = CheckHudClickRouting();
+			Report("浮层按钮点击不被完成截图钩子截走", hudClickRouting);
+			if (hudClickRouting)
 			{
 				passed++;
 			}
@@ -213,6 +230,68 @@ internal static class DataTestRunner
 		using SolidBrush brush = new SolidBrush(Color.White);
 		graphics.FillRectangle(brush, 8, 8, 48, 16);
 		return bitmap;
+	}
+
+	private static bool CheckScrollGeometryGuard()
+	{
+		ScrollAccumulator accumulator = new ScrollAccumulator(trimFixedBars: false, maxPixels: 1000000L);
+		accumulator.AddFirstFrame(CreateFrame(40, 30, 0));
+		int originalRows = accumulator.Rows;
+		bool normalFrameAccepted = accumulator.Push(CreateFrame(40, 30, 12), 12);
+		int rowsAfterNormalFrame = accumulator.Rows;
+		bool resizedFrameRejected = !accumulator.Push(CreateFrame(44, 30, 24), 12);
+		return normalFrameAccepted
+			&& rowsAfterNormalFrame == originalRows + 12
+			&& resizedFrameRejected
+			&& accumulator.GeometryChanged
+			&& accumulator.GapDetected
+			&& accumulator.Rows == rowsAfterNormalFrame;
+	}
+
+	private static ScreenFrame CreateFrame(int width, int height, int seed)
+	{
+		int[] pixels = new int[width * height];
+		byte[] gray = new byte[width * height];
+		for (int index = 0; index < pixels.Length; index++)
+		{
+			int value = (index + seed) & 0xFF;
+			pixels[index] = Color.FromArgb(value, value, value).ToArgb();
+			gray[index] = (byte)value;
+		}
+		return new ScreenFrame
+		{
+			Width = width,
+			Height = height,
+			Pixels = pixels,
+			Gray = gray
+		};
+	}
+
+	private static bool CheckHudClickRouting()
+	{
+		Rectangle bounds = new Rectangle(100, 100, 430, 72);
+		nint data = Marshal.AllocHGlobal(32);
+		try
+		{
+			Marshal.WriteInt32(data, 0, 140);
+			Marshal.WriteInt32(data, 4, 120);
+			bool insideRouted = RegionSelectorForm.ShouldRoutePointerToHud(true, bounds, data);
+			Marshal.WriteInt32(data, 0, 40);
+			Marshal.WriteInt32(data, 4, 40);
+			bool outsideRouted = RegionSelectorForm.ShouldRoutePointerToHud(true, bounds, data);
+			bool hiddenNotRouted = RegionSelectorForm.ShouldRoutePointerToHud(false, bounds, data);
+			bool emptyNotRouted = RegionSelectorForm.ShouldRoutePointerToHud(true, Rectangle.Empty, data);
+			bool nullDataNotRouted = RegionSelectorForm.ShouldRoutePointerToHud(true, bounds, IntPtr.Zero);
+			return insideRouted
+				&& !outsideRouted
+				&& !hiddenNotRouted
+				&& !emptyNotRouted
+				&& !nullDataNotRouted;
+		}
+		finally
+		{
+			Marshal.FreeHGlobal(data);
+		}
 	}
 
 	private static void Report(string name, bool passed)

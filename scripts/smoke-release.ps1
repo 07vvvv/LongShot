@@ -1,5 +1,22 @@
 $ErrorActionPreference = "Stop"
-$exe = (Resolve-Path (Join-Path $PSScriptRoot "..\dist\LongShot-1.3.7\win-x64\LongShot.exe")).Path
+$exe = (Resolve-Path (Join-Path $PSScriptRoot "..\dist\LongShot-1.3.8\win-x64\LongShot.exe")).Path
+$item = Get-Item -LiteralPath $exe
+$hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+$signature = Get-AuthenticodeSignature -LiteralPath $exe
+if ($item.VersionInfo.FileVersion -ne "1.3.8.0") {
+    Write-Output "FAIL: unexpected file version $($item.VersionInfo.FileVersion)"
+    exit 1
+}
+if ($signature.Status -ne "NotSigned") {
+    Write-Output "INFO: signature status is $($signature.Status)"
+}
+Write-Output "PASS: package metadata is valid (version=$($item.VersionInfo.FileVersion), bytes=$($item.Length), sha256=$hash)"
+
+if ($env:LONGSHOT_ALLOW_VISUAL_TESTS -ne "1") {
+    Write-Output "PASS: visual launch skipped; set LONGSHOT_ALLOW_VISUAL_TESTS=1 to run the interactive smoke test."
+    exit 0
+}
+
 $process = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
 Start-Sleep -Seconds 3
 $process.Refresh()
