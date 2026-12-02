@@ -50,8 +50,10 @@ internal static class CaptureNative
 	[DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
 	private static extern nint SetWindowLongPtr64(nint hWnd, int nIndex, nint dwNewLong);
 
-	[DllImport("user32.dll")]
-	public static extern bool SetCursorPos(int x, int y);
+#if DEBUG
+[DllImport("user32.dll")]
+public static extern bool SetCursorPos(int x, int y);
+#endif
 
 	[DllImport("user32.dll")]
 	public static extern bool GetCursorPos(out Point point);

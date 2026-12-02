@@ -1,7 +1,7 @@
 param(
     [string]$Version = "",
-    [string]$PreviousVersion = "1.3.9",
-    [string]$PreviousExeSha256 = "0D6A52B3BCAE967785D0355780E8176E6BF9F7AC1D4A0347C95F175EE556D9BD"
+    [string]$PreviousVersion = "1.4.0",
+    [string]$PreviousExeSha256 = "694C06AE6378300A504401FA482D9FA07A632AC8A4501ECBB1B801CAF2072AD9"
 )
 
 $ErrorActionPreference = "Stop"
@@ -65,6 +65,26 @@ function Get-ZipEntrySha256([string]$ZipPath, [string]$EntryName) {
     }
 }
 
+function Test-AsciiMarker([byte[]]$Data, [string]$Marker) {
+    $needle = [Text.Encoding]::ASCII.GetBytes($Marker)
+    if ($needle.Length -eq 0 -or $needle.Length -gt $Data.Length) {
+        return $false
+    }
+    for ($index = 0; $index -le $Data.Length - $needle.Length; $index++) {
+        $matched = $true
+        for ($offset = 0; $offset -lt $needle.Length; $offset++) {
+            if ($Data[$index + $offset] -ne $needle[$offset]) {
+                $matched = $false
+                break
+            }
+        }
+        if ($matched) {
+            return $true
+        }
+    }
+    return $false
+}
+
 Write-Output "=== LongShot release audit: $Version ==="
 
 $debugBuild = Invoke-Build "Debug"
@@ -104,6 +124,35 @@ Check ($publishScript.Contains("package-release.ps1")) "Publish script uses dete
 Check ($packageScript.Contains('CreateEntry("LongShot.exe"')) "Package builder writes only LongShot.exe"
 Check ($smokeScript.Contains("LongShot-$Version")) "Smoke script path matches $Version"
 Check ($smokeScript.Contains("`"$Version.0`"")) "Smoke script file version matches $Version"
+
+$releaseAssembly = Join-Path $root "src\LongShot\bin\Release\net10.0-windows10.0.19041.0\LongShot.dll"
+Check (Test-Path -LiteralPath $releaseAssembly -PathType Leaf) "Release application assembly exists"
+if (Test-Path -LiteralPath $releaseAssembly -PathType Leaf) {
+    $releaseAssemblyBytes = [IO.File]::ReadAllBytes($releaseAssembly)
+    $forbiddenReleaseMarkers = @(
+        "SetCursorPos",
+        "SendInput",
+        "mouse_event",
+        "HeadlessCaptureTestRunner",
+        "OverlayTestRunner",
+        "LiveScrollTestRunner",
+        "SelftestRunner",
+        "GrabTestRunner",
+        "StitchTestRunner",
+        "DataTestRunner",
+        "PathTestRunner",
+        "UiSmokeRunner",
+        "UiShotRunner",
+        "StartupTestRunner",
+        "AlignTestRunner",
+        "ProbeRunner",
+        "HiddenHost",
+        "IconMaker"
+    )
+    foreach ($marker in $forbiddenReleaseMarkers) {
+        Check (-not (Test-AsciiMarker $releaseAssemblyBytes $marker)) "Release assembly excludes $marker"
+    }
+}
 
 $previousExe = Join-Path $root "dist\rollback\LongShot-$PreviousVersion.exe"
 Check (Test-Path -LiteralPath $previousExe -PathType Leaf) "Previous release rollback EXE $PreviousVersion exists"

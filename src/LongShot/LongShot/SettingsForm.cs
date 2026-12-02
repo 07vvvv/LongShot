@@ -493,6 +493,8 @@ public sealed class SettingsForm : HotkeyHostForm
 	private Control BuildFolderRow()
 	{
 		_txtFolder.AccessibleName = "截图保存目录";
+		_txtFolder.AccessibleDescription = "留空时使用系统图片目录下的 LongShot 文件夹";
+		_txtFolder.PlaceholderText = "默认：图片\\LongShot";
 		RoundedPanel shell = CreateFieldShell(_txtFolder, 34);
 		shell.Dock = DockStyle.Fill;
 		shell.Margin = new Padding(0, 0, 10, 0);

@@ -18,8 +18,8 @@
 
 前往本仓库的 **Releases** 页面，下载最新的：
 
-- `LongShot-v1.4.0-win-x64.zip`
-- `LongShot-v1.4.0-win-x64.zip.sha256`
+- `LongShot-v1.4.1-win-x64.zip`
+- `LongShot-v1.4.1-win-x64.zip.sha256`
 
 解压后双击 `LongShot.exe`，不需要安装 .NET。首次运行默认启用 `Ctrl+Alt+L`。
 
@@ -51,7 +51,7 @@
 | **结束前确认** | 所有完成路径都会先确认最终画面停稳与位移；最后一次采样后页面继续移动时会补抓，无法确认则失败。 |
 | **浮层可操作** | 进度浮层的“完成 / 取消”均可正常鼠标点击；“取消”不会误触发导出。 |
 | **浮层生命周期** | 浮层不会被用户单独关闭，避免后台抓取访问已释放控件；重叠判断和屏幕内约束使用实际 DPI 边界。 |
-| **不移动指针** | 向选区内的目标窗口直接投递 `WM_MOUSEWHEEL`，生产路径不使用 `SetCursorPos`、`SendInput` 或 `mouse_event`。 |
+| **不移动指针** | 向选区内的目标窗口直接投递 `WM_MOUSEWHEEL`，生产路径不使用 `SetCursorPos`、`SendInput` 或 `mouse_event`；Release 应用程序集也不包含这些 API。 |
 | **原子导出** | 先在目标目录写临时文件，完整编码后再原子改名；失败不会留下半个最终图片。 |
 | **简洁设置** | “通用 / 高级”两页、按需构建，接近 Apple 的克制风格；最小窗口尺寸下两页均不裁切、不出滚动条。 |
 | **可靠快捷键** | 重复应用当前组合不会误报占用；清除热键会同时删除主配置和 `.bak` 备份。 |
@@ -109,7 +109,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\background-regressio
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release-audit.ps1
 ```
 
-它会重新构建并跑完整回归，同时核对版本字段、上一版回退文件、桌面/发布 EXE、ZIP 内 EXE、SHA-256 和残留进程。
+它会重新构建并跑完整回归，同时核对版本字段、上一版回退文件、桌面/发布 EXE、ZIP 内 EXE、SHA-256、Release 程序集指针 API 隔离和残留进程。
 
 会显示窗口、读取屏幕或注入系统输入的测试默认直接 `SKIP`。仅在明确需要人工观察时设置：
 
@@ -123,7 +123,7 @@ LongShot.exe --overlaytest
 仓库自带发布脚本：
 
 ```text
-upload-to-github.cmd 07vvvv/LongShot v1.4.0
+upload-to-github.cmd 07vvvv/LongShot v1.4.1
 ```
 
 脚本会构建 → 生成仅含 EXE 的 ZIP 与 SHA-256 → 提交源码 → 推送 → 创建或更新 Release。`bin`、`obj`、`dist`、ZIP 和日志均由 `.gitignore` 排除。

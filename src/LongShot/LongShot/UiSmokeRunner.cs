@@ -30,6 +30,8 @@ internal static class UiSmokeRunner
 				Console.WriteLine($"  PASS：选区窗口构造正常，覆盖范围 {selector.Bounds.Width}×{selector.Bounds.Height}（未显示）");
 			}
 			bool compact = form.PageCountForTest == 2 && form.SegmentsForTest.ItemCount == 2;
+			TextBox? folderBox = FindControlByAccessibleName(form, "截图保存目录") as TextBox;
+			bool folderHintVisible = folderBox?.PlaceholderText.Contains("LongShot", StringComparison.Ordinal) == true;
 			form.SelectPageForTest(1);
 			bool advancedSelected = form.SelectedPageNameForTest == "高级";
 			form.SelectPageForTest(0);
@@ -50,7 +52,10 @@ internal static class UiSmokeRunner
 			Console.WriteLine((offscreenDetected && onscreenAccepted)
 				? "  PASS：设置窗口离开所有显示器时会被识别并可重新居中。"
 				: $"  FAIL：显示器可见性判断异常（离屏={offscreenDetected}，屏内={onscreenAccepted}）。");
-			ok = compact && advancedSelected && returnedToCommon && offscreenDetected && onscreenAccepted;
+			Console.WriteLine(folderHintVisible
+				? "  PASS：保存位置为空时会显示默认图片目录提示。"
+				: "  FAIL：保存位置缺少默认目录提示。");
+			ok = compact && folderHintVisible && advancedSelected && returnedToCommon && offscreenDetected && onscreenAccepted;
 		}
 		catch (Exception ex)
 		{
@@ -133,5 +138,22 @@ internal static class UiSmokeRunner
 		catch
 		{
 		}
+	}
+
+	private static Control? FindControlByAccessibleName(Control parent, string accessibleName)
+	{
+		if (string.Equals(parent.AccessibleName, accessibleName, StringComparison.Ordinal))
+		{
+			return parent;
+		}
+		foreach (Control child in parent.Controls)
+		{
+			Control? match = FindControlByAccessibleName(child, accessibleName);
+			if (match != null)
+			{
+				return match;
+			}
+		}
+		return null;
 	}
 }
