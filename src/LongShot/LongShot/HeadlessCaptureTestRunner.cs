@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -21,7 +22,10 @@ internal static class HeadlessCaptureTestRunner
 		Console.WriteLine("=== 无界面长截图自检（不显示窗口 / 不移动光标 / 不读取屏幕）===");
 		int passed = 0;
 		int failed = 0;
+		RunCase("抓帧解码", BitmapDecode, ref passed, ref failed);
 		RunCase("快速滚动", FastBurst, ref passed, ref failed);
+		RunCase("长距离快速滚动", FastBurstLong, ref passed, ref failed);
+		RunCase("快速滚动反向", ReverseBurst, ref passed, ref failed);
 		RunCase("快速滚动 + 延迟绘制", DeferredPaint, ref passed, ref failed);
 		RunCase("快速滚动后立即完成", FastBurstThenFinish, ref passed, ref failed);
 		RunCase("目标忽略滚轮", IgnoredWheel, ref passed, ref failed);
@@ -33,6 +37,48 @@ internal static class HeadlessCaptureTestRunner
 		RunCase("结果回调异常不影响关闭", ResultHandlerFailureIsolated, ref passed, ref failed);
 		Console.WriteLine($"\n结果：{passed} PASS，{failed} FAIL");
 		Environment.ExitCode = failed == 0 ? 0 : 1;
+	}
+
+	private static (bool Pass, string Detail) BitmapDecode()
+	{
+		const int width = 37;
+		const int height = 13;
+		using Bitmap bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+		for (int y = 0; y < height; y++)
+		{
+			for (int x = 0; x < width; x++)
+			{
+				bitmap.SetPixel(x, y, Color.FromArgb(255, (x * 7 + y) & 0xFF, (x + y * 11) & 0xFF, (x * 13 + y * 3) & 0xFF));
+			}
+		}
+		ScreenFrame frame = ScreenGrabber.DecodeBitmap(bitmap);
+		bool pixelsOk = frame.Width == width
+			&& frame.Height == height
+			&& frame.Pixels.Length == width * height
+			&& frame.Gray.Length == width * height;
+		bool colorsOk = pixelsOk;
+		if (colorsOk)
+		{
+			for (int y = 0; y < height; y++)
+			{
+				for (int x = 0; x < width; x++)
+				{
+					int index = y * width + x;
+					Color expectedColor = Color.FromArgb(255, (x * 7 + y) & 0xFF, (x + y * 11) & 0xFF, (x * 13 + y * 3) & 0xFF);
+					int expectedGray = (expectedColor.R * 299 + expectedColor.G * 587 + expectedColor.B * 114) / 1000;
+					if (frame.Pixels[index] != expectedColor.ToArgb() || frame.Gray[index] != expectedGray)
+					{
+						colorsOk = false;
+						break;
+					}
+				}
+				if (!colorsOk)
+				{
+					break;
+				}
+			}
+		}
+		return (pixelsOk && colorsOk, $"{frame.Width}×{frame.Height}，像素/灰度一致={colorsOk}");
 	}
 
 	private static void RunCase(string name, Func<(bool Pass, string Detail)> test, ref int passed, ref int failed)
@@ -72,7 +118,8 @@ internal static class HeadlessCaptureTestRunner
 		bool contentOk = ContentMatches(form, page, expectedRows, pageTop: 0);
 		bool backgroundOnly = !form.IsHandleCreated && !form.Visible && !form.HudVisible && !form.HookInstalled;
 		bool pass = target.Posted == 6
-			&& form.SegmentsForTest == 7
+			&& form.SegmentsForTest >= 3
+			&& form.SegmentsForTest <= 4
 			&& form.RowsForTest == expectedRows
 			&& form.CursorForTest == 144
 			&& !form.IncompleteForTest
@@ -80,6 +127,47 @@ internal static class HeadlessCaptureTestRunner
 			&& contentOk
 			&& backgroundOnly;
 		return (pass, $"投递 {target.Posted} 格，{form.SegmentsForTest} 段，{form.RowsForTest} 行，内容一致={contentOk}，后台隔离={backgroundOnly}");
+	}
+
+	private static (bool Pass, string Detail) FastBurstLong()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 4201);
+		ImmediateScrollTarget target = new ImmediateScrollTarget(page, rowsPerWheelStep: 19);
+		using RegionSelectorForm form = CreateHeadlessForm(target.Read, target.Post);
+		form.QueueWheelForTest(1440);
+		Pump(form);
+		int expectedRows = Height + 12 * 19;
+		bool contentOk = ContentMatches(form, page, expectedRows, pageTop: 0);
+		bool pass = target.Posted == 12
+			&& form.SegmentsForTest >= 5
+			&& form.SegmentsForTest <= 6
+			&& form.RowsForTest == expectedRows
+			&& form.CursorForTest == 228
+			&& !form.IncompleteForTest
+			&& !form.GapDetectedForTest
+			&& contentOk;
+		return (pass, $"排队 12 格，{form.SegmentsForTest} 段，{form.RowsForTest} 行，内容一致={contentOk}");
+	}
+
+	private static (bool Pass, string Detail) ReverseBurst()
+	{
+		SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 4401);
+		ImmediateScrollTarget target = new ImmediateScrollTarget(page, rowsPerWheelStep: 24);
+		using RegionSelectorForm form = CreateHeadlessForm(target.Read, target.Post);
+		form.QueueWheelForTest(480);
+		form.QueueWheelForTest(-360);
+		Pump(form);
+		int expectedRows = Height + 4 * 24;
+		bool contentOk = ContentMatches(form, page, expectedRows, pageTop: 0);
+		bool pass = target.Posted == 7
+			&& form.SegmentsForTest >= 2
+			&& form.SegmentsForTest <= 3
+			&& form.RowsForTest == expectedRows
+			&& form.CursorForTest == 24
+			&& !form.IncompleteForTest
+			&& !form.GapDetectedForTest
+			&& contentOk;
+		return (pass, $"下滚 4 格再上滚 3 格，光标 {form.CursorForTest}，累计 {form.RowsForTest} 行，内容一致={contentOk}");
 	}
 
 	private static (bool Pass, string Detail) DeferredPaint()
@@ -126,7 +214,8 @@ internal static class HeadlessCaptureTestRunner
 		Pump(form);
 		int expectedRows = Height + 6 * 24;
 		bool pass = target.Posted == 6
-			&& form.SegmentsForTest == 7
+			&& form.SegmentsForTest >= 3
+			&& form.SegmentsForTest <= 4
 			&& form.RowsForTest == expectedRows
 			&& form.CursorForTest == 144
 			&& !form.IncompleteForTest

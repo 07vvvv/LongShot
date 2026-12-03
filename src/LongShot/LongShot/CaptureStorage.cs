@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 
@@ -52,7 +53,7 @@ internal static class CaptureStorage
 		string folder = explicitFolder ?? ResolveOutputFolder(settings, out _);
 		string prefix = string.IsNullOrWhiteSpace(settings.FileNamePrefix) ? "longshot" : settings.FileNamePrefix;
 		string extension = settings.ImageFormat == ImageFileFormat.Jpeg ? ".jpg" : ".png";
-		string stamp = (now ?? DateTime.Now).ToString("yyyyMMdd_HHmmss_fff");
+		string stamp = (now ?? DateTime.Now).ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
 		string stem = prefix + "_" + stamp;
 		string path = UniquePath(folder, stem, extension);
 		string tempPath = path + "." + Environment.ProcessId + "." + Guid.NewGuid().ToString("N") + ".tmp";

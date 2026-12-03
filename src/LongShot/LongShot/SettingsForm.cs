@@ -874,6 +874,7 @@ public sealed class SettingsForm : HotkeyHostForm
 		_chkTrimFixedBars.Checked = _settings.TrimFixedBars;
 		_chkAdaptive.Checked = _settings.AdaptiveCapture;
 		_chkExcludeHud.Checked = _settings.ExcludeHudFromCapture;
+		_chkCloseToTray.Checked = _settings.CloseToTray;
 		_chkTrayNotifications.Checked = _settings.ShowTrayNotifications;
 	}
 

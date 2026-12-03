@@ -59,6 +59,10 @@ public sealed class RegionSelectorForm : Form
 
 	private const int MaxWheelStepsWithoutMotionBeforeIncomplete = 3;
 
+	private const int WheelBatchMaxSteps = 3;
+
+	private const int WheelBatchSafetyDivisor = 3;
+
 	private const int WheelSlowStepLogMilliseconds = 250;
 
 	private const string AlignmentWarning = "正在确认滚动位置…";
@@ -136,6 +140,8 @@ public sealed class RegionSelectorForm : Form
 	private int _lastDh;
 
 	private int _wheelStepsWithoutMotion;
+
+	private int _wheelRowsPerStandardStep;
 
 	private DateTime _lastMovementUtc = DateTime.UtcNow;
 
@@ -306,6 +312,7 @@ public sealed class RegionSelectorForm : Form
 		_missStreak = 0;
 		_lastDh = 0;
 		_wheelStepsWithoutMotion = 0;
+		_wheelRowsPerStandardStep = 0;
 		ResetWheelQueueState();
 		_incompleteMessage = null;
 		_resultRaised = false;
@@ -434,6 +441,7 @@ public sealed class RegionSelectorForm : Form
 			return;
 		}
 		_capturing = true;
+		_wheelRowsPerStandardStep = 0;
 		_wheelTargetReady = false;
 		try
 		{
@@ -653,6 +661,20 @@ public sealed class RegionSelectorForm : Form
 		return false;
 	}
 
+	private int DetermineWheelBatchSteps()
+	{
+		if (_wheelRowsPerStandardStep <= 0 || !_accumulator.HasContent)
+		{
+			return 1;
+		}
+		int viewportRows = Math.Max(24, _accumulator.Height);
+		long safeAdvance = Math.Max(24, viewportRows / WheelBatchSafetyDivisor);
+		int geometryLimit = Math.Max(1, (int)(safeAdvance / _wheelRowsPerStandardStep));
+		long remainingRows = _accumulator.RemainingRows;
+		int budgetLimit = Math.Max(1, (int)(remainingRows / _wheelRowsPerStandardStep));
+		return Math.Clamp(Math.Min(geometryLimit, budgetLimit), 1, WheelBatchMaxSteps);
+	}
+
 	private bool TryGetCursorPosition(out Point point)
 	{
 		Func<Point>? reader = CursorPositionForTest;
@@ -678,16 +700,27 @@ public sealed class RegionSelectorForm : Form
 			bool tailSettled = false;
 			while (IsWheelPumpActive(runId))
 			{
-				if (_wheelQueue.TryDequeue(out int delta))
+				if (_wheelQueue.TryDequeueBatch(DetermineWheelBatchSteps(), out int[] deltas))
 				{
 					tailSettled = false;
 					_hud?.SetTitle(_finishAfterWheelQueue ? "正在补齐排队滚动…" : "滚动较快，正在自动分步补齐…");
 					Stopwatch stepWatch = Stopwatch.StartNew();
-					if (WheelInjectorForTest != null)
+					int deltaMagnitude = 0;
+					bool injectionFailed = false;
+					foreach (int delta in deltas)
 					{
-						WheelInjectorForTest(delta);
+						deltaMagnitude += Math.Abs(delta);
+						if (WheelInjectorForTest != null)
+						{
+							WheelInjectorForTest(delta);
+						}
+						else if (!InjectQueuedWheel(delta))
+						{
+							injectionFailed = true;
+							break;
+						}
 					}
-					else if (!InjectQueuedWheel(delta))
+					if (injectionFailed)
 					{
 						break;
 					}
@@ -708,9 +741,14 @@ public sealed class RegionSelectorForm : Form
 					{
 						break;
 					}
+					int movementUnits = Math.Max(
+						1,
+						(int)Math.Round(
+							deltaMagnitude / (double)WheelScrollQueue.StandardWheelDelta,
+							MidpointRounding.AwayFromZero));
 					if (step.Alignment.Dh == 0)
 					{
-						_wheelStepsWithoutMotion++;
+						_wheelStepsWithoutMotion += movementUnits;
 						if (WheelInjectorForTest == null
 							&& _accumulator.Segments <= 1
 							&& _wheelStepsWithoutMotion >= MaxWheelStepsWithoutMotionBeforeIncomplete)
@@ -722,10 +760,13 @@ public sealed class RegionSelectorForm : Form
 					else
 					{
 						_wheelStepsWithoutMotion = 0;
+						_wheelRowsPerStandardStep = Math.Max(
+							_wheelRowsPerStandardStep,
+							(int)Math.Round(Math.Abs(step.Alignment.Dh) / (double)movementUnits));
 					}
 					if (stepWatch.ElapsedMilliseconds >= WheelSlowStepLogMilliseconds)
 					{
-						StartLog.Write($"滚轮回放单格耗时 {stepWatch.ElapsedMilliseconds} ms（{Math.Abs(delta)} 增量，队列剩余 {_wheelQueue.Count}）。");
+						StartLog.Write($"滚轮回放单批耗时 {stepWatch.ElapsedMilliseconds} ms（{deltas.Length} 格，队列剩余 {_wheelQueue.Count}）。");
 					}
 					if (_incompleteMessage != null || _accumulator.GapDetected)
 					{

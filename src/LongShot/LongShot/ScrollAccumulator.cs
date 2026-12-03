@@ -58,6 +58,8 @@ public sealed class ScrollAccumulator
 
 	private long RowLimit => Math.Min(MaxRowsHardLimit, Math.Max(1000L, _maxPixels / (long)Math.Max(1, Width)));
 
+	internal long RemainingRows => HasContent ? Math.Max(0L, RowLimit - Rows) : 0L;
+
 	public ScrollAccumulator()
 		: this(trimFixedBars: true, 30000000L)
 	{

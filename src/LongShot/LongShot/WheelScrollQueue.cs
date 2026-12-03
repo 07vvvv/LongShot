@@ -112,6 +112,46 @@ internal sealed class WheelScrollQueue
 		}
 	}
 
+	public bool TryDequeueBatch(int maximumSteps, out int[] deltas)
+	{
+		deltas = Array.Empty<int>();
+		if (maximumSteps <= 0)
+		{
+			return false;
+		}
+		lock (_gate)
+		{
+			if (_steps.Count == 0
+				&& _pendingDelta != 0L
+				&& Environment.TickCount64 >= _pendingFlushAtMilliseconds)
+			{
+				FlushPendingLocked();
+			}
+			if (_steps.Count == 0)
+			{
+				return false;
+			}
+			int direction = Math.Sign(_steps.Peek());
+			int count = 0;
+			int[] batch = new int[Math.Min(maximumSteps, _steps.Count)];
+			while (count < batch.Length)
+			{
+				int next = _steps.Peek();
+				if (Math.Sign(next) != direction)
+				{
+					break;
+				}
+				batch[count++] = _steps.Dequeue();
+			}
+			if (count != batch.Length)
+			{
+				Array.Resize(ref batch, count);
+			}
+			deltas = batch;
+			return count > 0;
+		}
+	}
+
 	public void Clear()
 	{
 		lock (_gate)

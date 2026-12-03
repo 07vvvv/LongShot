@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -72,6 +73,14 @@ internal static class DataTestRunner
 				{
 					passed++;
 				}
+			}
+
+			total++;
+			bool invariantStamp = CheckInvariantTimestamp(folder);
+			Report("文件名时间戳不受系统区域设置影响", invariantStamp);
+			if (invariantStamp)
+			{
+				passed++;
 			}
 
 			total++;
@@ -240,6 +249,27 @@ internal static class DataTestRunner
 		using SolidBrush brush = new SolidBrush(Color.White);
 		graphics.FillRectangle(brush, 8, 8, 48, 16);
 		return bitmap;
+	}
+
+	private static bool CheckInvariantTimestamp(string folder)
+	{
+		CultureInfo previousCulture = CultureInfo.CurrentCulture;
+		try
+		{
+			CultureInfo.CurrentCulture = new CultureInfo("ar-SA");
+			using Bitmap bitmap = CreateBitmap();
+			AppSettings settings = new AppSettings
+			{
+				ImageFormat = ImageFileFormat.Png,
+				FileNamePrefix = "culture"
+			};
+			string path = CaptureStorage.Save(bitmap, settings, new DateTime(2026, 1, 2, 3, 4, 5, 0), folder);
+			return Path.GetFileName(path).StartsWith("culture_20260102_030405_000.png", StringComparison.Ordinal);
+		}
+		finally
+		{
+			CultureInfo.CurrentCulture = previousCulture;
+		}
 	}
 
 	private static bool CheckScrollGeometryGuard()

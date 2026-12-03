@@ -1,12 +1,21 @@
 using System;
 using System.Drawing;
 using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
 
 namespace LongShot;
 
 public static class ScreenGrabber
 {
+	private static readonly object BufferGate = new object();
+
+	private static Bitmap? _bufferBitmap;
+
+	private static Graphics? _bufferGraphics;
+
+	private static int _bufferWidth;
+
+	private static int _bufferHeight;
+
 	public static ScreenFrame Grab(Rectangle rect)
 	{
 		return Grab(rect, 30000000L);
@@ -21,28 +30,57 @@ public static class ScreenGrabber
 		ValidateSize(rect, maxPixels);
 		int width = rect.Width;
 		int height = rect.Height;
-		int[] array = new int[width * height];
-		byte[] array2 = new byte[width * height];
-		using Bitmap bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-		using (Graphics graphics = Graphics.FromImage(bitmap))
+		lock (BufferGate)
 		{
-			graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, rect.Size, CopyPixelOperation.SourceCopy);
+			Bitmap bitmap = EnsureBuffer(width, height);
+			_bufferGraphics!.CopyFromScreen(rect.Left, rect.Top, 0, 0, rect.Size, CopyPixelOperation.SourceCopy);
+			return DecodeBitmap(bitmap);
 		}
+	}
+
+	private static Bitmap EnsureBuffer(int width, int height)
+	{
+		if (_bufferBitmap != null && _bufferWidth == width && _bufferHeight == height)
+		{
+			return _bufferBitmap;
+		}
+		_bufferGraphics?.Dispose();
+		_bufferBitmap?.Dispose();
+		_bufferBitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+		_bufferGraphics = Graphics.FromImage(_bufferBitmap);
+		_bufferWidth = width;
+		_bufferHeight = height;
+		return _bufferBitmap;
+	}
+
+	internal static ScreenFrame DecodeBitmap(Bitmap bitmap)
+	{
+		int width = bitmap.Width;
+		int height = bitmap.Height;
+		int[] pixels = new int[width * height];
+		byte[] gray = new byte[width * height];
 		BitmapData bitmapData = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
 		try
 		{
-			int[] array3 = new int[width];
-			for (int i = 0; i < height; i++)
+			unsafe
 			{
-				Marshal.Copy(bitmapData.Scan0 + i * bitmapData.Stride, array3, 0, width);
-				int num = i * width;
-				for (int j = 0; j < width; j++)
+				fixed (int* destination = pixels)
+				fixed (byte* luminance = gray)
 				{
-					int num2 = (array[num + j] = array3[j]);
-					int num3 = num2 & 0xFF;
-					int num4 = (num2 >> 8) & 0xFF;
-					int num5 = (num2 >> 16) & 0xFF;
-					array2[num + j] = (byte)((num5 * 299 + num4 * 587 + num3 * 114) / 1000);
+					for (int row = 0; row < height; row++)
+					{
+						int* source = (int*)((byte*)bitmapData.Scan0 + row * bitmapData.Stride);
+						int offset = row * width;
+						for (int column = 0; column < width; column++)
+						{
+							int color = source[column];
+							destination[offset + column] = color;
+							int blue = color & 0xFF;
+							int green = (color >> 8) & 0xFF;
+							int red = (color >> 16) & 0xFF;
+							luminance[offset + column] = (byte)((red * 299 + green * 587 + blue * 114) / 1000);
+						}
+					}
 				}
 			}
 		}
@@ -54,8 +92,8 @@ public static class ScreenGrabber
 		{
 			Width = width,
 			Height = height,
-			Gray = array2,
-			Pixels = array
+			Gray = gray,
+			Pixels = pixels
 		};
 	}
 

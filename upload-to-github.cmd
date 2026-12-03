@@ -7,7 +7,7 @@ cd /d "%~dp0"
 set "REPO=%~1"
 set "TAG=%~2"
 if "%REPO%"=="" set "REPO=07vvvv/LongShot"
-if "%TAG%"=="" set "TAG=v1.4.1"
+if "%TAG%"=="" set "TAG=v1.4.2"
 
 echo Repo: %REPO%    Tag: %TAG%
 echo.
