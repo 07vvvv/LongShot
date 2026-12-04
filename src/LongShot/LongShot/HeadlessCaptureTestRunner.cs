@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -42,6 +43,8 @@ internal static class HeadlessCaptureTestRunner
 		RunCase("长距离快速滚动", FastBurstLong, ref passed, ref failed);
                 RunCase("原生滚轮跟随", NativeWheelFollow, ref passed, ref failed);
                 RunCase("原生滚轮直接放行", NativeWheelPassThrough, ref passed, ref failed);
+                RunCase("原生滚轮持续动画超时", NativeUnstableFailsClosed, ref passed, ref failed);
+                RunCase("原生滚轮连续抓帧失败", NativeCaptureFailureFailsClosed, ref passed, ref failed);
 		RunCase("快速滚动反向", ReverseBurst, ref passed, ref failed);
 		RunCase("快速滚动 + 延迟绘制", DeferredPaint, ref passed, ref failed);
 		RunCase("快速滚动后立即完成", FastBurstThenFinish, ref passed, ref failed);
@@ -225,6 +228,80 @@ internal static class HeadlessCaptureTestRunner
                 {
                         Marshal.FreeHGlobal(wheelData);
                 }
+        }
+
+        private static (bool Pass, string Detail) NativeUnstableFailsClosed()
+        {
+                int seed = 0;
+                using RegionSelectorForm form = CreateHeadlessForm(
+                        () => CreateNoiseFrame(Width, Height, seed++),
+                        (_, _) => true);
+                Stopwatch watch = Stopwatch.StartNew();
+                SynchronizationContext? previous = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(null);
+                try
+                {
+                        form.PumpNativeWheelCaptureForTestAsync().GetAwaiter().GetResult();
+                }
+                finally
+                {
+                        SynchronizationContext.SetSynchronizationContext(previous);
+                        form.EndHeadlessCaptureForTest();
+                }
+                watch.Stop();
+                string message = form.IncompleteMessageForTest ?? string.Empty;
+                bool pass = !form.IsCapturing
+                        && form.IncompleteForTest
+                        && message.Contains("无法配准", StringComparison.Ordinal)
+                        && watch.ElapsedMilliseconds < 6000;
+                return (pass, $"{watch.ElapsedMilliseconds} ms 内停止，抓取中={form.IsCapturing}，提示=“{message}”");
+        }
+
+        private static (bool Pass, string Detail) NativeCaptureFailureFailsClosed()
+        {
+                using RegionSelectorForm form = CreateHeadlessForm(
+                        () => throw new InvalidOperationException("模拟连续抓帧失败"),
+                        (_, _) => true);
+                Stopwatch watch = Stopwatch.StartNew();
+                SynchronizationContext? previous = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(null);
+                try
+                {
+                        form.PumpNativeWheelCaptureForTestAsync().GetAwaiter().GetResult();
+                }
+                finally
+                {
+                        SynchronizationContext.SetSynchronizationContext(previous);
+                        form.EndHeadlessCaptureForTest();
+                }
+                watch.Stop();
+                string message = form.IncompleteMessageForTest ?? string.Empty;
+                bool pass = !form.IsCapturing
+                        && form.IncompleteForTest
+                        && message.Contains("连续抓帧失败", StringComparison.Ordinal)
+                        && watch.ElapsedMilliseconds < 5000;
+                return (pass, $"{watch.ElapsedMilliseconds} ms 内停止，抓取中={form.IsCapturing}，提示=“{message}”");
+        }
+
+        private static ScreenFrame CreateNoiseFrame(int width, int height, int seed)
+        {
+                int[] pixels = new int[width * height];
+                byte[] gray = new byte[width * height];
+                uint state = (uint)(seed * 747796405 + 2891336453);
+                for (int index = 0; index < pixels.Length; index++)
+                {
+                        state = state * 1664525u + 1013904223u;
+                        byte value = (byte)(state >> 24);
+                        gray[index] = value;
+                        pixels[index] = -16777216 | (value << 16) | (value << 8) | value;
+                }
+                return new ScreenFrame
+                {
+                        Width = width,
+                        Height = height,
+                        Pixels = pixels,
+                        Gray = gray
+                };
         }
 
 	private static (bool Pass, string Detail) ReverseBurst()

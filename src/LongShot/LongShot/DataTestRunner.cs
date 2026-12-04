@@ -373,16 +373,8 @@ internal static class DataTestRunner
         private static bool CheckGuideRender()
         {
                 Rectangle selection = new Rectangle(100, 100, 400, 300);
-                using CaptureGuideForm guide = new CaptureGuideForm(selection);
-                guide.CreateControl();
-                bool surroundsSelection = guide.Left < selection.Left
-                        && guide.Top < selection.Top
-                        && guide.Right > selection.Right
-                        && guide.Bottom > selection.Bottom;
-                return surroundsSelection
-                        && guide.Width > selection.Width
-                        && guide.Height > selection.Height
-                        && guide.RenderForTest();
+                using CaptureGuide guide = new CaptureGuide(selection, 18, 13, 16, 8, 1f);
+                return guide.FormCountForTest == 4 && guide.RenderForTest();
         }
 
 	private static void Report(string name, bool passed)

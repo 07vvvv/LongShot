@@ -7,6 +7,14 @@ using System.Windows.Forms;
 
 namespace LongShot;
 
+internal enum CaptureGuidePart
+{
+	Top,
+	Bottom,
+	Left,
+	Right
+}
+
 internal sealed class CaptureGuideForm : Form
 {
 	private const int WsExLayered = 0x00080000;
@@ -19,7 +27,17 @@ internal sealed class CaptureGuideForm : Form
 
 	private const int UlwAlpha = 0x00000002;
 
+	private readonly CaptureGuidePart _part;
+
 	private readonly int _padding;
+
+	private readonly int _gap;
+
+	private readonly int _corner;
+
+	private readonly int _mark;
+
+	private readonly float _scale;
 
 	private Bitmap? _surface;
 
@@ -52,7 +70,7 @@ internal sealed class CaptureGuideForm : Form
 	}
 
 	[DllImport("user32.dll", SetLastError = true)]
-	private static extern IntPtr GetDC(nint hWnd);
+	private static extern nint GetDC(nint hWnd);
 
 	[DllImport("user32.dll")]
 	private static extern int ReleaseDC(nint hWnd, nint hDC);
@@ -93,9 +111,21 @@ internal sealed class CaptureGuideForm : Form
 		}
 	}
 
-	public CaptureGuideForm(Rectangle selectionOnScreen)
+	internal CaptureGuideForm(
+		Rectangle bounds,
+		CaptureGuidePart part,
+		int padding,
+		int gap,
+		int corner,
+		int mark,
+		float scale)
 	{
-		_padding = Math.Max(14, (int)Math.Round(18.0 * Math.Max(96, DeviceDpi) / 96.0));
+		_part = part;
+		_padding = Math.Max(1, padding);
+		_gap = Math.Max(1, gap);
+		_corner = Math.Max(1, corner);
+		_mark = Math.Max(1, mark);
+		_scale = Math.Max(1f, scale);
 		FormBorderStyle = FormBorderStyle.None;
 		StartPosition = FormStartPosition.Manual;
 		ShowInTaskbar = false;
@@ -108,7 +138,7 @@ internal sealed class CaptureGuideForm : Form
 			| ControlStyles.SupportsTransparentBackColor,
 			true);
 		BackColor = Color.Transparent;
-		Bounds = Rectangle.Inflate(selectionOnScreen, _padding, _padding);
+		Bounds = bounds;
 	}
 
 	protected override void OnShown(EventArgs e)
@@ -155,7 +185,28 @@ internal sealed class CaptureGuideForm : Form
 			CreateHandle();
 		}
 		RenderLayered();
-		return _surface != null && _surface.Width == Width && _surface.Height == Height;
+		if (_surface == null || _surface.Width != Width || _surface.Height != Height)
+		{
+			return false;
+		}
+		Point sample = GuideSamplePoint();
+		if (sample.X < 0 || sample.Y < 0 || sample.X >= Width || sample.Y >= Height)
+		{
+			return false;
+		}
+		return _surface.GetPixel(0, 0).A == 0
+			&& _surface.GetPixel(sample.X, sample.Y).A > 0;
+	}
+
+	private Point GuideSamplePoint()
+	{
+		return _part switch
+		{
+			CaptureGuidePart.Top => new Point(Width / 2, _padding - _gap),
+			CaptureGuidePart.Bottom => new Point(Width / 2, _corner + _gap),
+			CaptureGuidePart.Left => new Point(_padding - _gap, Height / 2),
+			_ => new Point(Width - (_padding - _gap), Height / 2)
+		};
 	}
 
 	private void RenderLayered()
@@ -210,67 +261,113 @@ internal sealed class CaptureGuideForm : Form
 	{
 		graphics.SmoothingMode = SmoothingMode.AntiAlias;
 		graphics.CompositingQuality = CompositingQuality.HighQuality;
-		float scale = Math.Max(1f, Math.Max(96, DeviceDpi) / 96f);
-		float inset = 4.5f * scale;
-		float radius = 9f * scale;
-		RectangleF frame = new RectangleF(inset, inset, Width - inset * 2f, Height - inset * 2f);
-		if (frame.Width <= 2f || frame.Height <= 2f)
+		switch (_part)
 		{
-			return;
+			case CaptureGuidePart.Top:
+				DrawTop(graphics);
+				break;
+			case CaptureGuidePart.Bottom:
+				DrawBottom(graphics);
+				break;
+			case CaptureGuidePart.Left:
+				DrawLeft(graphics);
+				break;
+			case CaptureGuidePart.Right:
+				DrawRight(graphics);
+				break;
 		}
-		using GraphicsPath path = AppleTheme.RoundedRect(frame, radius);
-		using (Pen shadow = new Pen(Color.FromArgb(95, 0, 0, 0), 5f * scale))
-		{
-			graphics.DrawPath(shadow, path);
-		}
-		using (Pen outline = new Pen(Color.FromArgb(238, 255, 255, 255), 3f * scale))
-		{
-			graphics.DrawPath(outline, path);
-		}
-		using (Pen accent = new Pen(Color.FromArgb(245, AppleTheme.Accent), 1.5f * scale))
-		{
-			graphics.DrawPath(accent, path);
-		}
-		float corner = 17f * scale;
-		DrawCorner(graphics, frame.Left, frame.Top, 1f, 1f, corner, scale);
-		DrawCorner(graphics, frame.Right, frame.Top, -1f, 1f, corner, scale);
-		DrawCorner(graphics, frame.Left, frame.Bottom, 1f, -1f, corner, scale);
-		DrawCorner(graphics, frame.Right, frame.Bottom, -1f, -1f, corner, scale);
-		DrawSideMark(graphics, new PointF(frame.Left, frame.Top + frame.Height / 2f), -1f, 0f, scale);
-		DrawSideMark(graphics, new PointF(frame.Right, frame.Top + frame.Height / 2f), 1f, 0f, scale);
-		DrawSideMark(graphics, new PointF(frame.Left + frame.Width / 2f, frame.Top), 0f, -1f, scale);
-		DrawSideMark(graphics, new PointF(frame.Left + frame.Width / 2f, frame.Bottom), 0f, 1f, scale);
 	}
 
-	private static void DrawCorner(Graphics graphics, float x, float y, float dx, float dy, float length, float scale)
+	private void DrawTop(Graphics graphics)
 	{
-		PointF vertical = new PointF(x, y + dy * length);
-		PointF corner = new PointF(x, y);
-		PointF horizontal = new PointF(x + dx * length, y);
-		using (Pen halo = new Pen(Color.FromArgb(220, 255, 255, 255), 5.5f * scale))
-		{
-			graphics.DrawLine(halo, vertical, corner);
-			graphics.DrawLine(halo, corner, horizontal);
-		}
-		using Pen accent = new Pen(Color.FromArgb(250, AppleTheme.Accent), 2.2f * scale);
-		graphics.DrawLine(accent, vertical, corner);
-		graphics.DrawLine(accent, corner, horizontal);
+		float lineY = _padding - _gap;
+		float left = _padding - _gap;
+		float right = Width - (_padding - _gap);
+		DrawHorizontal(graphics, lineY, left, right);
+		DrawVertical(graphics, left, lineY, lineY + _corner);
+		DrawVertical(graphics, right, lineY, lineY + _corner);
+		DrawMidVertical(graphics, Width / 2f, lineY, lineY + _mark);
 	}
 
-	private static void DrawSideMark(Graphics graphics, PointF point, float dx, float dy, float scale)
+	private void DrawBottom(Graphics graphics)
 	{
-		float length = 9f * scale;
-		PointF end = new PointF(point.X + dx * length, point.Y + dy * length);
-		using (Pen halo = new Pen(Color.FromArgb(215, 255, 255, 255), 5f * scale))
+		float lineY = _corner + _gap;
+		float left = _padding - _gap;
+		float right = Width - (_padding - _gap);
+		DrawHorizontal(graphics, lineY, left, right);
+		DrawVertical(graphics, left, lineY, lineY - _corner);
+		DrawVertical(graphics, right, lineY, lineY - _corner);
+		DrawMidVertical(graphics, Width / 2f, lineY, lineY - _mark);
+	}
+
+	private void DrawLeft(Graphics graphics)
+	{
+		float lineX = _padding - _gap;
+		DrawVertical(graphics, lineX, 0f, Height);
+		DrawMidHorizontal(graphics, Height / 2f, lineX, lineX + _mark);
+	}
+
+	private void DrawRight(Graphics graphics)
+	{
+		float lineX = Width - (_padding - _gap);
+		DrawVertical(graphics, lineX, 0f, Height);
+		DrawMidHorizontal(graphics, Height / 2f, lineX, lineX - _mark);
+	}
+
+	private void DrawHorizontal(Graphics graphics, float y, float x1, float x2)
+	{
+		using (Pen shadow = new Pen(Color.FromArgb(95, 0, 0, 0), 5f * _scale))
 		{
-			graphics.DrawLine(halo, point, end);
+			graphics.DrawLine(shadow, x1, y, x2, y);
 		}
-		using (Pen accent = new Pen(Color.FromArgb(245, AppleTheme.Accent), 2f * scale))
+		using (Pen outline = new Pen(Color.FromArgb(238, 255, 255, 255), 3f * _scale))
 		{
-			graphics.DrawLine(accent, point, end);
-			float dot = 2.1f * scale;
+			graphics.DrawLine(outline, x1, y, x2, y);
+		}
+		using (Pen accent = new Pen(Color.FromArgb(245, AppleTheme.Accent), 1.5f * _scale))
+		{
+			graphics.DrawLine(accent, x1, y, x2, y);
+		}
+	}
+
+	private void DrawVertical(Graphics graphics, float x, float y1, float y2)
+	{
+		using (Pen shadow = new Pen(Color.FromArgb(95, 0, 0, 0), 5f * _scale))
+		{
+			graphics.DrawLine(shadow, x, y1, x, y2);
+		}
+		using (Pen outline = new Pen(Color.FromArgb(238, 255, 255, 255), 3f * _scale))
+		{
+			graphics.DrawLine(outline, x, y1, x, y2);
+		}
+		using (Pen accent = new Pen(Color.FromArgb(245, AppleTheme.Accent), 1.5f * _scale))
+		{
+			graphics.DrawLine(accent, x, y1, x, y2);
+		}
+	}
+
+	private void DrawMidVertical(Graphics graphics, float x, float y1, float y2)
+	{
+		DrawMidMark(graphics, x, y1, x, y2);
+	}
+
+	private void DrawMidHorizontal(Graphics graphics, float y, float x1, float x2)
+	{
+		DrawMidMark(graphics, x1, y, x2, y);
+	}
+
+	private void DrawMidMark(Graphics graphics, float x1, float y1, float x2, float y2)
+	{
+		using (Pen outline = new Pen(Color.FromArgb(215, 255, 255, 255), 5f * _scale))
+		{
+			graphics.DrawLine(outline, x1, y1, x2, y2);
+		}
+		using (Pen accent = new Pen(Color.FromArgb(245, AppleTheme.Accent), 2f * _scale))
+		{
+			graphics.DrawLine(accent, x1, y1, x2, y2);
+			float dot = 2.1f * _scale;
 			using SolidBrush brush = new SolidBrush(Color.FromArgb(250, AppleTheme.Accent));
-			graphics.FillEllipse(brush, end.X - dot, end.Y - dot, dot * 2f, dot * 2f);
+			graphics.FillEllipse(brush, x2 - dot, y2 - dot, dot * 2f, dot * 2f);
 		}
 	}
 

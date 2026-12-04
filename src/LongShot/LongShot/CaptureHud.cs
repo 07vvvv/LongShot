@@ -11,7 +11,7 @@ public sealed class CaptureHud : Form
 
 	public const int HudHeight = 72;
 
-	public const string ReadyTitle = "滚动页面 · 单击结束";
+	public const string ReadyTitle = "滚动页面 · 点击完成";
 
 	internal readonly record struct HudLayout(
 		Size Size,

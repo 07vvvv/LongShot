@@ -18,8 +18,8 @@
 
 Open the repository's **Releases** page and download:
 
-- `LongShot-v1.4.4-win-x64.zip`
-- `LongShot-v1.4.4-win-x64.zip.sha256`
+- `LongShot-v1.4.5-win-x64.zip`
+- `LongShot-v1.4.5-win-x64.zip.sha256`
 
 Unzip and run `LongShot.exe`. No .NET runtime is required. The first launch enables `Ctrl+Alt+L` by default.
 
@@ -47,15 +47,15 @@ A click-through range guide is shown just outside the selection while scrolling,
 
 | Feature | Description |
 | --- | --- |
-| **Complete or fail** | LongShot fails explicitly if initialization fails, the mouse hook is unavailable, alignment keeps failing, capture geometry changes, or the size limit is reached, instead of silently saving a broken image. If the page keeps animating, it preserves the confirmed continuous content and reports a warning. |
-| **Fast scrolling** | Real wheel input goes straight to the page, so scrolling speed matches the mouse wheel. Capture, alignment, and stitching continue in the background instead of replaying a wheel queue. Brief motion-induced misses do not abort immediately; only a page that stays unalignable after settling stops the capture. |
+| **Complete or fail** | LongShot fails explicitly if initialization fails, the mouse hook is unavailable, capture keeps failing, alignment stays unresolved, capture geometry changes, or the size limit is reached. If the page keeps animating, it preserves the confirmed continuous content and reports a warning. |
+| **Fast scrolling** | Real wheel input goes straight to the page, so scrolling speed matches the mouse wheel. Capture, alignment, and stitching continue in the background. Brief motion-induced misses do not abort immediately, but the capture loop has a hard timeout and cannot wait forever on persistent animation. |
 | **Steam / CEF** | Native wheel input passes through to the page under the selection, and focus is returned to the target window when capture starts, covering Steam/CEF clients without cross-integrity posting to CEF child windows. |
 | **Verified finish** | Finish, Enter, left-click, and the HUD button all confirm the final frame. If the page keeps changing but remains continuous, LongShot keeps the confirmed portion and reports a warning; if continuity cannot be confirmed, it fails. |
 | **Usable HUD** | Both “Finish” and “Cancel” on the capture HUD work with the mouse; Cancel no longer triggers an export. |
 | **DPI-aware HUD** | The HUD and its buttons are laid out from the current monitor DPI. Cancel is on the left and Finish is on the right, fully visible from 100% through 200% scaling. |
 | **HUD lifecycle** | The HUD cannot be closed independently, preventing background capture from touching disposed controls. Overlap checks and on-screen fitting use actual DPI-scaled bounds. |
 | **Pointer stays put** | Wheel input is delivered natively by Windows. The production path does not use `SetCursorPos`, `SendInput`, or `mouse_event`, and the Release application assembly contains none of those APIs. |
-| **Range guide** | A click-through rounded frame, corner marks, and edge guides are drawn just outside the selection. They never enter the long image, steal focus, or block the mouse. |
+| **Range guide** | A click-through rounded frame, corner marks, and edge guides are drawn just outside the selection. The guide uses four thin edge windows instead of one full-size bitmap, so even large selections add only a small amount of memory. It never enters the long image, steals focus, or blocks the mouse. |
 | **Atomic output** | The image is encoded to a temporary file and atomically renamed only after it is complete. A failure cannot leave a half-written final image. |
 | **Compact UI** | Two settings pages, “General / Advanced”, with controls built on demand and an intentionally restrained Apple-like layout. At the minimum window size, neither page clips or shows scrollbars. |
 | **Reliable hotkeys** | Reapplying the current hotkey no longer reports a false conflict. Clearing a hotkey removes both the main configuration and its `.bak` backup. |
@@ -105,7 +105,7 @@ Run the background-only regression suite:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\background-regression.ps1
 ```
 
-It covers stitching, the stress matrix, data/export, headless capture, UI smoke tests, startup timing, and offscreen UI screenshots. `--headlesscapturetest` creates no windows, reads no screen pixels, moves no pointer, and compares successful output pixel by pixel, including frame decoding, long fast bursts, native wheel following, native wheel pass-through, reverse scrolling, and “finish immediately after a fast burst”; the current suites pass `15/15` headless captures and `17/17` data/export checks. The offscreen UI regression also clicks the HUD Finish button, verifies button bounds at high DPI, and checks that the range guide renders offscreen. Real user settings, hotkeys, logs, and image output remain unchanged before and after the suite.
+It covers stitching, the stress matrix, data/export, headless capture, UI smoke tests, startup timing, and offscreen UI screenshots. `--headlesscapturetest` creates no windows, reads no screen pixels, moves no pointer, and compares successful output pixel by pixel, including frame decoding, long fast bursts, native wheel following, native wheel pass-through, persistent-animation timeout, repeated capture failure, reverse scrolling, and “finish immediately after a fast burst”; the current suites pass `17/17` headless captures and `17/17` data/export checks. The offscreen UI regression also clicks the HUD Finish button, verifies button bounds at high DPI, and checks that the range guide renders offscreen. Real user settings, hotkeys, logs, and image output remain unchanged before and after the suite.
 
 Run the release gate before publishing:
 
@@ -127,7 +127,7 @@ LongShot.exe --overlaytest
 The repository includes a release helper:
 
 ```text
-upload-to-github.cmd 07vvvv/LongShot v1.4.4
+upload-to-github.cmd 07vvvv/LongShot v1.4.5
 ```
 
 It builds, creates a ZIP containing only the EXE plus a SHA-256 file, commits source, pushes, and creates or updates the Release. `bin`, `obj`, `dist`, ZIP files, and logs are excluded by `.gitignore`.

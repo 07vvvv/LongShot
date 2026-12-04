@@ -172,7 +172,7 @@ public sealed class RegionSelectorForm : Form
 
 	private bool _replayWheelForTest;
 
-	private CaptureGuideForm? _guide;
+	private CaptureGuide? _guide;
 
 	private string? _completionWarning;
 
@@ -660,28 +660,36 @@ public sealed class RegionSelectorForm : Form
 		if (nCode >= 0 && _capturing && !_finishStarted && lParam != IntPtr.Zero)
 		{
 			int message = ((IntPtr)wParam).ToInt32();
-			if (message == CaptureNative.WmKeyDown || message == CaptureNative.WmSysKeyDown)
+			bool keyDown = message == CaptureNative.WmKeyDown || message == CaptureNative.WmSysKeyDown;
+			bool keyUp = message == CaptureNative.WmKeyUp || message == CaptureNative.WmSysKeyUp;
+			if (keyDown || keyUp)
 			{
 				int virtualKey = Marshal.ReadInt32(lParam);
 				if (virtualKey == CaptureNative.VkEscape)
 				{
-					try
+					if (keyDown)
 					{
-						BeginInvoke(CancelCapture);
-					}
-					catch (InvalidOperationException)
-					{
+						try
+						{
+							BeginInvoke(CancelCapture);
+						}
+						catch (InvalidOperationException)
+						{
+						}
 					}
 					return new IntPtr(1);
 				}
 				if (virtualKey == CaptureNative.VkReturn)
 				{
-					try
+					if (keyDown)
 					{
-						BeginInvoke(FinishCapture);
-					}
-					catch (InvalidOperationException)
-					{
+						try
+						{
+							BeginInvoke(FinishCapture);
+						}
+						catch (InvalidOperationException)
+						{
+						}
 					}
 					return new IntPtr(1);
 				}
@@ -717,13 +725,18 @@ public sealed class RegionSelectorForm : Form
 		}
 	}
 
-	private void QueueNativeWheelCapture()
+	private bool QueueNativeWheelCapture()
 	{
-		if (_nativeWheelCaptureRunning || SuppressWheelPlaybackForTest || !_capturing || _finishStarted || IsDisposed)
+		if (_nativeWheelCaptureRunning)
 		{
-			return;
+			return true;
+		}
+		if (SuppressWheelPlaybackForTest || !_capturing || _finishStarted || IsDisposed)
+		{
+			return false;
 		}
 		_nativeWheelCaptureRunning = true;
+		_completionWarning = null;
 		int runId = ++_wheelPumpRunId;
 		try
 		{
@@ -731,6 +744,7 @@ public sealed class RegionSelectorForm : Form
 			{
 				await PumpNativeWheelCaptureAsync(runId);
 			}));
+			return true;
 		}
 		catch (InvalidOperationException)
 		{
@@ -738,6 +752,7 @@ public sealed class RegionSelectorForm : Form
 			{
 				_nativeWheelCaptureRunning = false;
 			}
+			return false;
 		}
 	}
 
@@ -747,8 +762,11 @@ public sealed class RegionSelectorForm : Form
 		bool completed = false;
 		bool unstable = false;
 		int stableFrames = 0;
-		DateTime idleDeadline = DateTime.MaxValue;
+		bool movedSinceStart = false;
+		long idleDeadlineTicks = long.MaxValue;
 		bool captureFailureLogged = false;
+		int captureFailures = 0;
+		long lastAlignedTick = Environment.TickCount64;
 		ScreenFrame? lastSample = null;
 		try
 		{
@@ -759,17 +777,17 @@ public sealed class RegionSelectorForm : Form
 				bool idle = finishing || sinceWheel >= NativeWheelQuietMilliseconds;
 				if (idle)
 				{
-					if (idleDeadline == DateTime.MaxValue)
+					if (idleDeadlineTicks == long.MaxValue)
 					{
-						idleDeadline = DateTime.UtcNow.AddMilliseconds(
-							finishing ? NativeWheelFinishTimeoutMilliseconds : NativeWheelTailTimeoutMilliseconds);
+						idleDeadlineTicks = Environment.TickCount64
+							+ (finishing ? NativeWheelFinishTimeoutMilliseconds : NativeWheelTailTimeoutMilliseconds);
 					}
 					if (stableFrames >= NativeWheelStableFramesToFinish)
 					{
 						completed = true;
 						break;
 					}
-					if (DateTime.UtcNow >= idleDeadline)
+					if (Environment.TickCount64 >= idleDeadlineTicks)
 					{
 						unstable = true;
 						break;
@@ -778,7 +796,7 @@ public sealed class RegionSelectorForm : Form
 				else
 				{
 					stableFrames = 0;
-					idleDeadline = DateTime.MaxValue;
+					idleDeadlineTicks = long.MaxValue;
 				}
 				ScreenFrame sample;
 				try
@@ -788,14 +806,22 @@ public sealed class RegionSelectorForm : Form
 				catch (Exception ex)
 				{
 					_skipped++;
+					captureFailures++;
 					if (!captureFailureLogged)
 					{
 						captureFailureLogged = true;
 						StartLog.Write("跟随滚动抓帧失败，继续重试：" + ex.GetType().Name + " " + ex.Message);
 					}
+					if (captureFailures >= 24)
+					{
+						StartLog.Write("跟随滚动连续抓帧失败，已中止本次长截图。");
+						AbortForIncomplete(IncompleteOnCaptureFailure);
+						break;
+					}
 					await Task.Delay(NativeWheelFastIntervalMilliseconds);
 					continue;
 				}
+				captureFailures = 0;
 				if (!IsWheelPumpActive(runId))
 				{
 					break;
@@ -817,6 +843,11 @@ public sealed class RegionSelectorForm : Form
 					{
 						break;
 					}
+					lastAlignedTick = Environment.TickCount64;
+					if (alignment.Dh != 0)
+					{
+						movedSinceStart = true;
+					}
 					if (alignment.Dh == 0)
 					{
 						stableFrames++;
@@ -824,10 +855,6 @@ public sealed class RegionSelectorForm : Form
 					else
 					{
 						stableFrames = 0;
-						if (idle)
-						{
-							idleDeadline = DateTime.UtcNow.AddMilliseconds(NativeWheelTailTimeoutMilliseconds);
-						}
 					}
 				}
 				else
@@ -842,15 +869,17 @@ public sealed class RegionSelectorForm : Form
 							break;
 						}
 					}
+					if (Environment.TickCount64 - lastAlignedTick > 2500)
+					{
+						_accumulator.MarkIncomplete();
+						AbortForIncomplete(IncompleteOnMiss);
+						break;
+					}
 					stableFrames = 0;
 					_skipped++;
 					if (movingNow)
 					{
 						_missStreak = 0;
-						if (idle)
-						{
-							idleDeadline = DateTime.UtcNow.AddMilliseconds(NativeWheelTailTimeoutMilliseconds);
-						}
 						_hud?.SetTitle("正在跟随滚动…");
 					}
 					else
@@ -894,7 +923,9 @@ public sealed class RegionSelectorForm : Form
 		{
 			if (_accumulator.HasContent && !_accumulator.GapDetected && !_accumulator.LimitReached)
 			{
-				_completionWarning = "页面在结束前仍在变化，已保存已确认的连续内容。";
+				_completionWarning = movedSinceStart
+					? "页面在结束前仍在变化，已保存已确认的连续内容。"
+					: "未检测到有效页面滚动，已保存当前可见内容；请确认选区包含可滚动内容。";
 				_missStreak = 0;
 				completed = true;
 				StartLog.Write("跟随滚动等待停稳超时，保留已确认的连续内容。");
@@ -909,6 +940,10 @@ public sealed class RegionSelectorForm : Form
 		{
 			return;
 		}
+		if (!movedSinceStart && _accumulator.Segments <= 1)
+		{
+			_completionWarning ??= "未检测到有效页面滚动，已保存当前可见内容；请确认选区包含可滚动内容。";
+		}
 		if (_finishAfterWheelQueue)
 		{
 			_finishAfterWheelQueue = false;
@@ -916,7 +951,7 @@ public sealed class RegionSelectorForm : Form
 			FinishCapture();
 			return;
 		}
-		_hud?.SetTitle(CaptureHud.ReadyTitle);
+		_hud?.SetTitle(_finishAfterWheelQueue ? "正在确认最终画面…" : CaptureHud.ReadyTitle);
 		UpdateHud();
 		AdjustTimer(moved: true);
 #if DEBUG
@@ -1270,7 +1305,12 @@ public sealed class RegionSelectorForm : Form
 	private void ShowGuide()
 	{
 		CloseGuide();
-		CaptureGuideForm guide = new CaptureGuideForm(SelectionOnScreen());
+		float scale = Math.Max(1f, DeviceDpi / 96f);
+		int padding = Math.Max(14, (int)Math.Round(18f * scale));
+		int gap = Math.Max(10, (int)Math.Round(13f * scale));
+		int corner = Math.Max(12, (int)Math.Round(16f * scale));
+		int mark = Math.Max(6, (int)Math.Round(8f * scale));
+		CaptureGuide guide = new CaptureGuide(SelectionOnScreen(), padding, gap, corner, mark, scale);
 		_guide = guide;
 		try
 		{
@@ -1285,17 +1325,13 @@ public sealed class RegionSelectorForm : Form
 
 	private void CloseGuide()
 	{
-		CaptureGuideForm? guide = _guide;
+		CaptureGuide? guide = _guide;
 		_guide = null;
 		if (guide == null)
 		{
 			return;
 		}
-		guide.CloseFromOwner();
-		if (!guide.IsDisposed && !guide.Disposing)
-		{
-			guide.Dispose();
-		}
+		guide.Dispose();
 	}
 
 	private void CloseHud()
@@ -1317,12 +1353,13 @@ public sealed class RegionSelectorForm : Form
 	{
 		int val = _selection.X + (_selection.Width - hudSize.Width) / 2 + Bounds.Left;
 		val = Math.Max(Bounds.Left + 8, Math.Min(val, Bounds.Right - hudSize.Width - 8));
-		int num = _selection.Y - hudSize.Height - 12 + Bounds.Top;
+		int offset = Math.Max(16, hudSize.Height / 4);
+		int num = _selection.Y - hudSize.Height - offset + Bounds.Top;
 		if (num >= Bounds.Top + 8)
 		{
 			return (X: val, Y: num);
 		}
-		int num2 = _selection.Bottom + 12 + Bounds.Top;
+		int num2 = _selection.Bottom + offset + Bounds.Top;
 		if (num2 + hudSize.Height <= Bounds.Bottom - 8)
 		{
 			return (X: val, Y: num2);
@@ -1878,7 +1915,7 @@ public sealed class RegionSelectorForm : Form
 		{
 			_skipped++;
 		}
-		_hud?.SetTitle(CaptureHud.ReadyTitle);
+		_hud?.SetTitle(_finishAfterWheelQueue ? "正在确认最终画面…" : CaptureHud.ReadyTitle);
 		if (dh != 0)
 		{
 			_lastDh = dh;
@@ -2032,7 +2069,11 @@ public sealed class RegionSelectorForm : Form
 			_hud?.SetTitle("正在确认最终画面…");
 			if (_lastWheelInputTicks > 0)
 			{
-				QueueNativeWheelCapture();
+				if (!QueueNativeWheelCapture())
+				{
+					_finishAfterWheelQueue = false;
+					QueueWheelPump();
+				}
 			}
 			else
 			{

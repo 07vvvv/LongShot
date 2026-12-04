@@ -25,6 +25,10 @@ internal static class CaptureNative
 
 	public const int WmSysKeyDown = 260;
 
+	public const int WmKeyUp = 257;
+
+	public const int WmSysKeyUp = 261;
+
 	public const int VkEscape = 27;
 
 	public const int VkReturn = 13;
