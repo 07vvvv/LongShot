@@ -19,6 +19,16 @@ internal static class CaptureNative
 
 	public const int WmMouseWheel = 522;
 
+	public const int WhKeyboardLl = 13;
+
+	public const int WmKeyDown = 256;
+
+	public const int WmSysKeyDown = 260;
+
+	public const int VkEscape = 27;
+
+	public const int VkReturn = 13;
+
 	private const uint WdaExcludeFromCapture = 17u;
 
 	private static readonly nint HwndTopmost = new IntPtr(-1);
@@ -32,6 +42,8 @@ internal static class CaptureNative
 	private const uint GaRoot = 2u;
 
 	private delegate bool EnumChildProc(nint hwnd, nint lParam);
+
+	private delegate bool EnumWindowsProc(nint hwnd, nint lParam);
 
 	[StructLayout(LayoutKind.Sequential)]
 	private struct MsllHookStruct
@@ -97,6 +109,9 @@ public static extern bool SetCursorPos(int x, int y);
 	[DllImport("user32.dll")]
 	private static extern bool EnumChildWindows(nint parent, EnumChildProc callback, nint lParam);
 
+	[DllImport("user32.dll")]
+	private static extern bool EnumWindows(EnumWindowsProc callback, nint lParam);
+
 	[DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetClassNameW")]
 	private static extern int GetClassName(nint hwnd, StringBuilder className, int maxCount);
 
@@ -105,6 +120,12 @@ public static extern bool SetCursorPos(int x, int y);
 
 	[DllImport("user32.dll")]
 	private static extern bool GetWindowRect(nint hwnd, out WindowRect rect);
+
+	[DllImport("user32.dll")]
+	private static extern bool SetForegroundWindow(nint hWnd);
+
+	[DllImport("user32.dll")]
+	private static extern uint GetWindowThreadProcessId(nint hWnd, out uint processId);
 
 	[DllImport("user32.dll", SetLastError = true)]
 	private static extern bool PostMessage(nint hWnd, uint msg, nint wParam, nint lParam);
@@ -191,6 +212,40 @@ public static extern bool SetCursorPos(int x, int y);
 		return root != IntPtr.Zero
 			&& root != hit
 			&& PostMessage(root, WmMouseWheel, (nint)wheelState, (nint)location);
+	}
+
+	public static bool TryActivateWindowAt(Point screenPoint)
+	{
+		uint self = (uint)Environment.ProcessId;
+		nint found = IntPtr.Zero;
+		EnumWindows(delegate(nint hwnd, nint _)
+		{
+			if (!IsWindowVisible(hwnd) || !GetWindowRect(hwnd, out WindowRect rect))
+			{
+				return true;
+			}
+			Rectangle bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+			if (!bounds.Contains(screenPoint) || bounds.Width < 32 || bounds.Height < 32)
+			{
+				return true;
+			}
+			GetWindowThreadProcessId(hwnd, out uint processId);
+			if (processId == self)
+			{
+				return true;
+			}
+			string className = GetWindowClass(hwnd);
+			if (string.Equals(className, "Progman", StringComparison.Ordinal)
+				|| string.Equals(className, "WorkerW", StringComparison.Ordinal)
+				|| string.Equals(className, "Shell_TrayWnd", StringComparison.Ordinal)
+				|| string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.Ordinal))
+			{
+				return true;
+			}
+			found = hwnd;
+			return false;
+		}, IntPtr.Zero);
+		return found != IntPtr.Zero && SetForegroundWindow(found);
 	}
 
 	private static nint FindChromeRenderTarget(nint hit, Point screenPoint, nint browserTarget)

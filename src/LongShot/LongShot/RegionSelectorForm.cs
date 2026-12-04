@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -65,6 +66,18 @@ public sealed class RegionSelectorForm : Form
 
 	private const int WheelSlowStepLogMilliseconds = 250;
 
+	private const int NativeWheelQuietMilliseconds = 420;
+
+	private const int NativeWheelFastIntervalMilliseconds = 16;
+
+	private const int NativeWheelStableFramesToFinish = 3;
+
+	private const int NativeWheelMaxConsecutiveMisses = 18;
+
+	private const int NativeWheelTailTimeoutMilliseconds = 3500;
+
+	private const int NativeWheelFinishTimeoutMilliseconds = 2500;
+
 	private const string AlignmentWarning = "正在确认滚动位置…";
 
 	private const string IncompleteOnMiss = "连续无法配准滚动位置，部分内容可能未抓取，请取消后重试。";
@@ -93,11 +106,15 @@ public sealed class RegionSelectorForm : Form
 
 	private readonly CaptureNative.LowLevelMouseProc _mouseProc;
 
+	private readonly CaptureNative.LowLevelMouseProc _keyboardProc;
+
 	private readonly ScrollAccumulator _accumulator;
 
 	private readonly WheelScrollQueue _wheelQueue = new WheelScrollQueue();
 
 	private nint _mouseHook;
+
+	private nint _keyboardHook;
 
 	private Point _dragStart;
 
@@ -148,6 +165,16 @@ public sealed class RegionSelectorForm : Form
 	private long _wheelBoostUntilTicks;
 
 	private string? _incompleteMessage;
+
+	private long _lastWheelInputTicks;
+
+	private bool _nativeWheelCaptureRunning;
+
+	private bool _replayWheelForTest;
+
+	private CaptureGuideForm? _guide;
+
+	private string? _completionWarning;
 
 	internal bool IsCapturing => _capturing;
 
@@ -227,17 +254,36 @@ public sealed class RegionSelectorForm : Form
 		Text = "LongShot 选区";
 		AutoScaleMode = AutoScaleMode.Dpi;
 		_mouseProc = OnMouseHook;
+		_keyboardProc = OnKeyboardHook;
 		_timer.Tick += (object? _, EventArgs _) => GrabOnce();
 	}
 
 	internal bool InvokeHookForTest(int message)
 	{
-		return OnMouseHook(0, new IntPtr(message), IntPtr.Zero) != IntPtr.Zero;
+		bool previous = _replayWheelForTest;
+		_replayWheelForTest = true;
+		try
+		{
+			return OnMouseHook(0, new IntPtr(message), IntPtr.Zero) != IntPtr.Zero;
+		}
+		finally
+		{
+			_replayWheelForTest = previous;
+		}
 	}
 
 	internal bool InvokeHookForTest(int message, nint lParam)
 	{
-		return OnMouseHook(0, new IntPtr(message), lParam) != IntPtr.Zero;
+		bool previous = _replayWheelForTest;
+		_replayWheelForTest = true;
+		try
+		{
+			return OnMouseHook(0, new IntPtr(message), lParam) != IntPtr.Zero;
+		}
+		finally
+		{
+			_replayWheelForTest = previous;
+		}
 	}
 
 	internal void ClearWheelQueueForTest()
@@ -266,6 +312,30 @@ public sealed class RegionSelectorForm : Form
 	{
 		return PumpWheelQueueAsync();
 	}
+
+	internal Task PumpNativeWheelCaptureForTestAsync()
+	{
+		_lastWheelInputTicks = Environment.TickCount64;
+		int runId = ++_wheelPumpRunId;
+		_nativeWheelCaptureRunning = true;
+		return PumpNativeWheelCaptureAsync(runId);
+	}
+
+	internal bool InvokeNativeWheelHookForTest(nint lParam)
+	{
+		bool previous = _replayWheelForTest;
+		_replayWheelForTest = false;
+		try
+		{
+			return OnMouseHook(0, new IntPtr(CaptureNative.WmMouseWheel), lParam) != IntPtr.Zero;
+		}
+		finally
+		{
+			_replayWheelForTest = previous;
+		}
+	}
+
+	internal long LastWheelInputTicksForTest => _lastWheelInputTicks;
 
 	internal Bitmap BuildBitmapForTest()
 	{
@@ -303,6 +373,7 @@ public sealed class RegionSelectorForm : Form
 		_capturing = false;
 		_timer.Stop();
 		UninstallMouseHook();
+		CloseGuide();
 		CloseHud();
 		_hud = null;
 		_accumulator.Reset();
@@ -318,6 +389,8 @@ public sealed class RegionSelectorForm : Form
 		_resultRaised = false;
 		_lastMovementUtc = DateTime.UtcNow;
 		_wheelBoostUntilTicks = 0L;
+		_lastWheelInputTicks = 0L;
+		_completionWarning = null;
 	}
 
 	internal bool SimulateAlignmentMissForTest()
@@ -458,9 +531,14 @@ public sealed class RegionSelectorForm : Form
 			}
 #endif
 			RememberWheelTarget();
+			Rectangle targetSelection = SelectionOnScreen();
+			CaptureNative.TryActivateWindowAt(new Point(
+				targetSelection.Left + targetSelection.Width / 2,
+				targetSelection.Top + targetSelection.Height / 2));
 			Cursor = Cursors.Default;
 			Opacity = 0.0;
 			CaptureNative.MakeClickThrough(Handle);
+			ShowGuide();
 			ShowHud();
 			InstallMouseHook();
 			GrabOnce();
@@ -492,10 +570,20 @@ public sealed class RegionSelectorForm : Form
 		{
 			throw new InvalidOperationException("无法启用全局鼠标钩子，无法保证快速滚动时的内容完整性；本次未保存。");
 		}
+		_keyboardHook = CaptureNative.SetWindowsHookEx(CaptureNative.WhKeyboardLl, _keyboardProc, IntPtr.Zero, 0u);
+		if (_keyboardHook == IntPtr.Zero)
+		{
+			StartLog.Write("无法启用全局键盘钩子；仍可使用浮层按钮或左键完成截图。");
+		}
 	}
 
 	private void UninstallMouseHook()
 	{
+		if (_keyboardHook != IntPtr.Zero)
+		{
+			CaptureNative.UnhookWindowsHookEx(_keyboardHook);
+			_keyboardHook = IntPtr.Zero;
+		}
 		if (_mouseHook != IntPtr.Zero)
 		{
 			CaptureNative.UnhookWindowsHookEx(_mouseHook);
@@ -522,10 +610,17 @@ public sealed class RegionSelectorForm : Form
 				if (parsed)
 				{
 					RememberWheelTarget();
-					_wheelQueue.Enqueue(delta);
 					_wheelBoostUntilTicks = DateTime.UtcNow.AddMilliseconds(WheelBoostMilliseconds).Ticks;
-					QueueWheelPump();
-					return new IntPtr(1);
+					_lastWheelInputTicks = Environment.TickCount64;
+					if (_replayWheelForTest || SuppressWheelPlaybackForTest)
+					{
+						_wheelQueue.Enqueue(delta);
+						QueueWheelPump();
+						return new IntPtr(1);
+					}
+					_hud?.SetTitle("正在跟随滚动…");
+					QueueNativeWheelCapture();
+					return CaptureNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
 				}
 				return CaptureNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
 			}
@@ -560,6 +655,41 @@ public sealed class RegionSelectorForm : Form
 		return CaptureNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
 	}
 
+	private nint OnKeyboardHook(int nCode, nint wParam, nint lParam)
+	{
+		if (nCode >= 0 && _capturing && !_finishStarted && lParam != IntPtr.Zero)
+		{
+			int message = ((IntPtr)wParam).ToInt32();
+			if (message == CaptureNative.WmKeyDown || message == CaptureNative.WmSysKeyDown)
+			{
+				int virtualKey = Marshal.ReadInt32(lParam);
+				if (virtualKey == CaptureNative.VkEscape)
+				{
+					try
+					{
+						BeginInvoke(CancelCapture);
+					}
+					catch (InvalidOperationException)
+					{
+					}
+					return new IntPtr(1);
+				}
+				if (virtualKey == CaptureNative.VkReturn)
+				{
+					try
+					{
+						BeginInvoke(FinishCapture);
+					}
+					catch (InvalidOperationException)
+					{
+					}
+					return new IntPtr(1);
+				}
+			}
+		}
+		return CaptureNative.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+	}
+
 	internal static bool ShouldRoutePointerToHud(bool hudVisible, Rectangle hudBounds, nint mouseHookData)
 	{
 		if (!hudVisible || hudBounds.IsEmpty || !CaptureNative.TryGetMouseScreenPoint(mouseHookData, out Point point))
@@ -587,12 +717,227 @@ public sealed class RegionSelectorForm : Form
 		}
 	}
 
+	private void QueueNativeWheelCapture()
+	{
+		if (_nativeWheelCaptureRunning || SuppressWheelPlaybackForTest || !_capturing || _finishStarted || IsDisposed)
+		{
+			return;
+		}
+		_nativeWheelCaptureRunning = true;
+		int runId = ++_wheelPumpRunId;
+		try
+		{
+			BeginInvoke(new Action(async delegate
+			{
+				await PumpNativeWheelCaptureAsync(runId);
+			}));
+		}
+		catch (InvalidOperationException)
+		{
+			if (runId == _wheelPumpRunId)
+			{
+				_nativeWheelCaptureRunning = false;
+			}
+		}
+	}
+
+	private async Task PumpNativeWheelCaptureAsync(int runId)
+	{
+		_timer.Stop();
+		bool completed = false;
+		bool unstable = false;
+		int stableFrames = 0;
+		DateTime idleDeadline = DateTime.MaxValue;
+		bool captureFailureLogged = false;
+		ScreenFrame? lastSample = null;
+		try
+		{
+			while (IsWheelPumpActive(runId))
+			{
+				long sinceWheel = Environment.TickCount64 - _lastWheelInputTicks;
+				bool finishing = _finishAfterWheelQueue;
+				bool idle = finishing || sinceWheel >= NativeWheelQuietMilliseconds;
+				if (idle)
+				{
+					if (idleDeadline == DateTime.MaxValue)
+					{
+						idleDeadline = DateTime.UtcNow.AddMilliseconds(
+							finishing ? NativeWheelFinishTimeoutMilliseconds : NativeWheelTailTimeoutMilliseconds);
+					}
+					if (stableFrames >= NativeWheelStableFramesToFinish)
+					{
+						completed = true;
+						break;
+					}
+					if (DateTime.UtcNow >= idleDeadline)
+					{
+						unstable = true;
+						break;
+					}
+				}
+				else
+				{
+					stableFrames = 0;
+					idleDeadline = DateTime.MaxValue;
+				}
+				ScreenFrame sample;
+				try
+				{
+					sample = await CaptureFrameAsync();
+				}
+				catch (Exception ex)
+				{
+					_skipped++;
+					if (!captureFailureLogged)
+					{
+						captureFailureLogged = true;
+						StartLog.Write("跟随滚动抓帧失败，继续重试：" + ex.GetType().Name + " " + ex.Message);
+					}
+					await Task.Delay(NativeWheelFastIntervalMilliseconds);
+					continue;
+				}
+				if (!IsWheelPumpActive(runId))
+				{
+					break;
+				}
+				if (AbortIfFrameGeometryChanged(sample))
+				{
+					break;
+				}
+				ScreenFrame? priorSample = lastSample;
+				lastSample = sample;
+				FrameAlignment alignment = await EstimateAlignmentAsync(sample);
+				if (!IsWheelPumpActive(runId))
+				{
+					break;
+				}
+				if (alignment.Aligned)
+				{
+					if (!ApplyAlignedFrame(sample, alignment))
+					{
+						break;
+					}
+					if (alignment.Dh == 0)
+					{
+						stableFrames++;
+					}
+					else
+					{
+						stableFrames = 0;
+						if (idle)
+						{
+							idleDeadline = DateTime.UtcNow.AddMilliseconds(NativeWheelTailTimeoutMilliseconds);
+						}
+					}
+				}
+				else
+				{
+					bool movingNow = false;
+					if (priorSample != null)
+					{
+						ScreenFrame prior = priorSample;
+						movingNow = !await Task.Run(() => FrameStitcher.IsNearlyStatic(prior, sample, out double _));
+						if (!IsWheelPumpActive(runId))
+						{
+							break;
+						}
+					}
+					stableFrames = 0;
+					_skipped++;
+					if (movingNow)
+					{
+						_missStreak = 0;
+						if (idle)
+						{
+							idleDeadline = DateTime.UtcNow.AddMilliseconds(NativeWheelTailTimeoutMilliseconds);
+						}
+						_hud?.SetTitle("正在跟随滚动…");
+					}
+					else
+					{
+						_missStreak++;
+						_hud?.SetTitle(AlignmentWarning);
+						if (idle && _missStreak >= NativeWheelMaxConsecutiveMisses)
+						{
+							_accumulator.MarkIncomplete();
+							AbortForIncomplete(IncompleteOnMiss);
+							break;
+						}
+					}
+					UpdateHud();
+				}
+				await Task.Delay(alignment.Aligned && alignment.Dh != 0
+					? 2
+					: NativeWheelFastIntervalMilliseconds);
+			}
+		}
+		catch (Exception ex)
+		{
+			StartLog.Write("跟随滚动抓帧失败：" + ex.GetType().Name + " " + ex.Message);
+			if (_capturing && _incompleteMessage == null && runId == _wheelPumpRunId)
+			{
+				AbortForIncomplete(IncompleteOnCaptureFailure);
+			}
+		}
+		finally
+		{
+			if (runId == _wheelPumpRunId)
+			{
+				_nativeWheelCaptureRunning = false;
+			}
+		}
+		if (!IsWheelPumpActive(runId))
+		{
+			return;
+		}
+		if (unstable)
+		{
+			if (_accumulator.HasContent && !_accumulator.GapDetected && !_accumulator.LimitReached)
+			{
+				_completionWarning = "页面在结束前仍在变化，已保存已确认的连续内容。";
+				_missStreak = 0;
+				completed = true;
+				StartLog.Write("跟随滚动等待停稳超时，保留已确认的连续内容。");
+			}
+			else
+			{
+				AbortForIncomplete(IncompleteOnUnstable);
+				return;
+			}
+		}
+		if (!completed)
+		{
+			return;
+		}
+		if (_finishAfterWheelQueue)
+		{
+			_finishAfterWheelQueue = false;
+			_finishSettlementVerified = true;
+			FinishCapture();
+			return;
+		}
+		_hud?.SetTitle(CaptureHud.ReadyTitle);
+		UpdateHud();
+		AdjustTimer(moved: true);
+#if DEBUG
+		if (HeadlessForTest)
+		{
+			return;
+		}
+#endif
+		if (_capturing && !_timer.Enabled)
+		{
+			_timer.Start();
+		}
+	}
+
 	private void ResetWheelQueueState()
 	{
 		_wheelPumpRunId++;
 		_wheelQueue.Clear();
 		_finishAfterWheelQueue = false;
 		_wheelPumpRunning = false;
+		_nativeWheelCaptureRunning = false;
 		_wheelDeliveryFailureLogged = false;
 		_finishSettlementVerified = false;
 	}
@@ -922,6 +1267,37 @@ public sealed class RegionSelectorForm : Form
 		_hudOverlapsSelection = SelectionOnScreen().IntersectsWith(_hud.Bounds);
 	}
 
+	private void ShowGuide()
+	{
+		CloseGuide();
+		CaptureGuideForm guide = new CaptureGuideForm(SelectionOnScreen());
+		_guide = guide;
+		try
+		{
+			guide.Show();
+		}
+		catch (Exception ex)
+		{
+			StartLog.Write("截图范围提示线显示失败：" + ex.GetType().Name + " " + ex.Message);
+			CloseGuide();
+		}
+	}
+
+	private void CloseGuide()
+	{
+		CaptureGuideForm? guide = _guide;
+		_guide = null;
+		if (guide == null)
+		{
+			return;
+		}
+		guide.CloseFromOwner();
+		if (!guide.IsDisposed && !guide.Disposing)
+		{
+			guide.Dispose();
+		}
+	}
+
 	private void CloseHud()
 	{
 		CaptureHud? hud = _hud;
@@ -956,7 +1332,7 @@ public sealed class RegionSelectorForm : Form
 
 	private void GrabOnce()
 	{
-		if (!_capturing || _finishStarted || _finishAfterWheelQueue || _wheelPumpRunning || _incompleteMessage != null)
+		if (!_capturing || _finishStarted || _finishAfterWheelQueue || _wheelPumpRunning || _nativeWheelCaptureRunning || _incompleteMessage != null)
 		{
 			return;
 		}
@@ -1551,6 +1927,7 @@ public sealed class RegionSelectorForm : Form
 		_timer.Stop();
 		UninstallMouseHook();
 		_capturing = false;
+		CloseGuide();
 		UpdateHud();
 		_hud?.SetIncomplete(message);
 		StartLog.Write("截图内容不完整：" + message);
@@ -1625,6 +2002,13 @@ public sealed class RegionSelectorForm : Form
 		{
 			return;
 		}
+		if (_nativeWheelCaptureRunning)
+		{
+			_finishAfterWheelQueue = true;
+			_timer.Stop();
+			_hud?.SetTitle("正在确认最终画面…");
+			return;
+		}
 		if (_wheelPumpRunning || _wheelQueue.Count > 0)
 		{
 			_finishAfterWheelQueue = true;
@@ -1646,7 +2030,14 @@ public sealed class RegionSelectorForm : Form
 			_finishAfterWheelQueue = true;
 			_timer.Stop();
 			_hud?.SetTitle("正在确认最终画面…");
-			QueueWheelPump();
+			if (_lastWheelInputTicks > 0)
+			{
+				QueueNativeWheelCapture();
+			}
+			else
+			{
+				QueueWheelPump();
+			}
 			return;
 		}
 		_finishSettlementVerified = false;
@@ -1654,6 +2045,7 @@ public sealed class RegionSelectorForm : Form
 		ResetWheelQueueState();
 		UninstallMouseHook();
 		_timer.Stop();
+		CloseGuide();
 		if (_missStreak > 0 && _incompleteMessage == null)
 		{
 			_incompleteMessage = IncompleteOnUnresolvedMiss;
@@ -1714,6 +2106,10 @@ public sealed class RegionSelectorForm : Form
 					warning = AppendWarning(warning, "自动打开图片失败，请从保存目录手动打开。");
 				}
 			}
+			if (!string.IsNullOrEmpty(_completionWarning))
+			{
+				warning = AppendWarning(warning, _completionWarning);
+			}
 			CaptureResult result = new CaptureResult(CaptureResultStatus.Completed, path, path != null, copied, _accumulator.LimitReached, opened, warning);
 			Complete(result);
 			Close();
@@ -1760,6 +2156,7 @@ public sealed class RegionSelectorForm : Form
 		UninstallMouseHook();
 		_timer.Stop();
 		_capturing = false;
+		CloseGuide();
 		Complete(CaptureResult.Cancelled(_accumulator.LimitReached));
 		Close();
 	}
@@ -1811,6 +2208,7 @@ public sealed class RegionSelectorForm : Form
 		UninstallMouseHook();
 		_timer.Stop();
 		_timer.Dispose();
+		CloseGuide();
 		CloseHud();
 		if (!_resultRaised)
 		{

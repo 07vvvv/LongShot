@@ -18,8 +18,8 @@
 
 Open the repository's **Releases** page and download:
 
-- `LongShot-v1.4.3-win-x64.zip`
-- `LongShot-v1.4.3-win-x64.zip.sha256`
+- `LongShot-v1.4.4-win-x64.zip`
+- `LongShot-v1.4.4-win-x64.zip.sha256`
 
 Unzip and run `LongShot.exe`. No .NET runtime is required. The first launch enables `Ctrl+Alt+L` by default.
 
@@ -41,19 +41,21 @@ When finished, LongShot:
 
 Scrolling up and down is supported; scrolling back over content already captured does not append duplicates.
 Even if the hotkey is unset or taken by another app, captures can still be started from the settings window or tray menu.
+A click-through range guide is shown just outside the selection while scrolling, so the capture boundary stays visible; the guide is outside the capture area and never appears in the long image.
 
 ## Features
 
 | Feature | Description |
 | --- | --- |
-| **Complete or fail** | LongShot fails explicitly if initialization fails, the mouse hook is unavailable, wheel delivery fails, the target ignores scrolling, alignment is uncertain, the page never settles, capture geometry changes, replay throws, or the size limit is reached, instead of silently saving a partial image. |
-| **Fast scrolling** | Wheel input is queued first; after one calibration step, small same-direction steps are replayed in safe-overlap batches, each verified for real movement before capture. Screen buffers are reused and decoded in one pass; delayed painting is retried. |
-| **Steam / CEF** | Wheel input is posted to the actual `Chrome_RenderWidgetHostHWND` under the pointer instead of a composition-only D3D window, with a CEF browser-parent fallback. |
-| **Verified finish** | Every finish path confirms a settled, non-moving final frame. Late movement is recaptured; an unstable page fails instead of exporting stale content. |
+| **Complete or fail** | LongShot fails explicitly if initialization fails, the mouse hook is unavailable, alignment keeps failing, capture geometry changes, or the size limit is reached, instead of silently saving a broken image. If the page keeps animating, it preserves the confirmed continuous content and reports a warning. |
+| **Fast scrolling** | Real wheel input goes straight to the page, so scrolling speed matches the mouse wheel. Capture, alignment, and stitching continue in the background instead of replaying a wheel queue. Brief motion-induced misses do not abort immediately; only a page that stays unalignable after settling stops the capture. |
+| **Steam / CEF** | Native wheel input passes through to the page under the selection, and focus is returned to the target window when capture starts, covering Steam/CEF clients without cross-integrity posting to CEF child windows. |
+| **Verified finish** | Finish, Enter, left-click, and the HUD button all confirm the final frame. If the page keeps changing but remains continuous, LongShot keeps the confirmed portion and reports a warning; if continuity cannot be confirmed, it fails. |
 | **Usable HUD** | Both “Finish” and “Cancel” on the capture HUD work with the mouse; Cancel no longer triggers an export. |
 | **DPI-aware HUD** | The HUD and its buttons are laid out from the current monitor DPI. Cancel is on the left and Finish is on the right, fully visible from 100% through 200% scaling. |
 | **HUD lifecycle** | The HUD cannot be closed independently, preventing background capture from touching disposed controls. Overlap checks and on-screen fitting use actual DPI-scaled bounds. |
-| **Pointer stays put** | `WM_MOUSEWHEEL` is posted directly to the target window inside the selection. The production path does not use `SetCursorPos`, `SendInput`, or `mouse_event`, and the Release application assembly contains none of those APIs. |
+| **Pointer stays put** | Wheel input is delivered natively by Windows. The production path does not use `SetCursorPos`, `SendInput`, or `mouse_event`, and the Release application assembly contains none of those APIs. |
+| **Range guide** | A click-through rounded frame, corner marks, and edge guides are drawn just outside the selection. They never enter the long image, steal focus, or block the mouse. |
 | **Atomic output** | The image is encoded to a temporary file and atomically renamed only after it is complete. A failure cannot leave a half-written final image. |
 | **Compact UI** | Two settings pages, “General / Advanced”, with controls built on demand and an intentionally restrained Apple-like layout. At the minimum window size, neither page clips or shows scrollbars. |
 | **Reliable hotkeys** | Reapplying the current hotkey no longer reports a false conflict. Clearing a hotkey removes both the main configuration and its `.bak` backup. |
@@ -103,7 +105,7 @@ Run the background-only regression suite:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\background-regression.ps1
 ```
 
-It covers stitching, the stress matrix, data/export, headless capture, UI smoke tests, startup timing, and offscreen UI screenshots. `--headlesscapturetest` creates no windows, reads no screen pixels, moves no pointer, and compares successful output pixel by pixel, including frame decoding, long fast bursts, reverse scrolling, and “finish immediately after a fast burst”; the current suites pass `13/13` headless captures and `16/16` data/export checks. The offscreen UI regression also clicks the HUD Finish button and verifies button bounds at high DPI. Real user settings, hotkeys, logs, and image output remain unchanged before and after the suite.
+It covers stitching, the stress matrix, data/export, headless capture, UI smoke tests, startup timing, and offscreen UI screenshots. `--headlesscapturetest` creates no windows, reads no screen pixels, moves no pointer, and compares successful output pixel by pixel, including frame decoding, long fast bursts, native wheel following, native wheel pass-through, reverse scrolling, and “finish immediately after a fast burst”; the current suites pass `15/15` headless captures and `17/17` data/export checks. The offscreen UI regression also clicks the HUD Finish button, verifies button bounds at high DPI, and checks that the range guide renders offscreen. Real user settings, hotkeys, logs, and image output remain unchanged before and after the suite.
 
 Run the release gate before publishing:
 
@@ -125,7 +127,7 @@ LongShot.exe --overlaytest
 The repository includes a release helper:
 
 ```text
-upload-to-github.cmd 07vvvv/LongShot v1.4.3
+upload-to-github.cmd 07vvvv/LongShot v1.4.4
 ```
 
 It builds, creates a ZIP containing only the EXE plus a SHA-256 file, commits source, pushes, and creates or updates the Release. `bin`, `obj`, `dist`, ZIP files, and logs are excluded by `.gitignore`.
@@ -133,7 +135,7 @@ It builds, creates a ZIP containing only the EXE plus a SHA-256 file, commits so
 ## Known limits
 
 - Strictly periodic, fully animated, or otherwise ambiguous content can make the scroll displacement mathematically impossible to identify. LongShot fails explicitly instead of guessing.
-- Video, ads, or persistent animation may prevent reliable alignment. LongShot will not export using a frame that is still moving.
+- Video, ads, or persistent animation may prevent reliable alignment. LongShot preserves the confirmed continuous content with a warning when possible, and fails when continuity cannot be confirmed.
 - Reaching the configured pixel limit fails immediately without saving a partial image. Raise the limit, reduce the selection, or capture in segments.
 
 Release notes are available under **Releases**. Signing status is documented in `SIGNING.md`.

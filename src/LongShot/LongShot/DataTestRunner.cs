@@ -123,6 +123,14 @@ internal static class DataTestRunner
 				passed++;
 			}
 
+                        total++;
+                        bool guideRender = CheckGuideRender();
+                        Report("截图范围提示线可离屏渲染", guideRender);
+                        if (guideRender)
+                        {
+                                passed++;
+                        }
+
 			total++;
 			bool hudCloseGuard = CaptureHud.ShouldBlockUserClose(CloseReason.UserClosing, allowClose: false)
 				&& !CaptureHud.ShouldBlockUserClose(CloseReason.UserClosing, allowClose: true)
@@ -361,6 +369,21 @@ internal static class DataTestRunner
 		}
 		return true;
 	}
+
+        private static bool CheckGuideRender()
+        {
+                Rectangle selection = new Rectangle(100, 100, 400, 300);
+                using CaptureGuideForm guide = new CaptureGuideForm(selection);
+                guide.CreateControl();
+                bool surroundsSelection = guide.Left < selection.Left
+                        && guide.Top < selection.Top
+                        && guide.Right > selection.Right
+                        && guide.Bottom > selection.Bottom;
+                return surroundsSelection
+                        && guide.Width > selection.Width
+                        && guide.Height > selection.Height
+                        && guide.RenderForTest();
+        }
 
 	private static void Report(string name, bool passed)
 	{

@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$exe = (Resolve-Path (Join-Path $PSScriptRoot "..\dist\LongShot-1.4.3\win-x64\LongShot.exe")).Path
+$exe = (Resolve-Path (Join-Path $PSScriptRoot "..\dist\LongShot-1.4.4\win-x64\LongShot.exe")).Path
 $item = Get-Item -LiteralPath $exe
 $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
 $signature = Get-AuthenticodeSignature -LiteralPath $exe
-if ($item.VersionInfo.FileVersion -ne "1.4.3.0") {
+if ($item.VersionInfo.FileVersion -ne "1.4.4.0") {
     Write-Output "FAIL: unexpected file version $($item.VersionInfo.FileVersion)"
     exit 1
 }

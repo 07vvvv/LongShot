@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -16,6 +17,20 @@ internal static class HeadlessCaptureTestRunner
 
 	private const int PassMark = 120;
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MsllHookStructTest
+        {
+                public Point Pt;
+
+                public int MouseData;
+
+                public int Flags;
+
+                public int Time;
+
+                public nint ExtraInfo;
+        }
+
 	public static void Run()
 	{
 		ProbeRunner.UseUtf8Console();
@@ -25,6 +40,8 @@ internal static class HeadlessCaptureTestRunner
 		RunCase("抓帧解码", BitmapDecode, ref passed, ref failed);
 		RunCase("快速滚动", FastBurst, ref passed, ref failed);
 		RunCase("长距离快速滚动", FastBurstLong, ref passed, ref failed);
+                RunCase("原生滚轮跟随", NativeWheelFollow, ref passed, ref failed);
+                RunCase("原生滚轮直接放行", NativeWheelPassThrough, ref passed, ref failed);
 		RunCase("快速滚动反向", ReverseBurst, ref passed, ref failed);
 		RunCase("快速滚动 + 延迟绘制", DeferredPaint, ref passed, ref failed);
 		RunCase("快速滚动后立即完成", FastBurstThenFinish, ref passed, ref failed);
@@ -148,6 +165,67 @@ internal static class HeadlessCaptureTestRunner
 			&& contentOk;
 		return (pass, $"排队 12 格，{form.SegmentsForTest} 段，{form.RowsForTest} 行，内容一致={contentOk}");
 	}
+
+        private static (bool Pass, string Detail) NativeWheelFollow()
+        {
+                SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 4301);
+                int offset = 0;
+                int reads = 0;
+                using RegionSelectorForm form = CreateHeadlessForm(
+                        () =>
+                        {
+                                if (reads < 8)
+                                {
+                                        offset += 24;
+                                }
+                                reads++;
+                                return page.Slice(offset, Height);
+                        },
+                        (_, _) => true);
+                SynchronizationContext? previous = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(null);
+                try
+                {
+                        form.PumpNativeWheelCaptureForTestAsync().GetAwaiter().GetResult();
+                }
+                finally
+                {
+                        SynchronizationContext.SetSynchronizationContext(previous);
+                        form.EndHeadlessCaptureForTest();
+                }
+                int expectedRows = Height + offset - 24;
+                bool contentOk = ContentMatches(form, page, expectedRows, pageTop: 24);
+                bool pass = offset == 192
+                        && form.RowsForTest == expectedRows
+                        && form.CursorForTest == offset - 24
+                        && !form.IncompleteForTest
+                        && !form.GapDetectedForTest
+                        && contentOk;
+                return (pass, $"原生跟随 {offset} 行，{form.SegmentsForTest} 段，{form.RowsForTest} 行，内容一致={contentOk}");
+        }
+
+        private static (bool Pass, string Detail) NativeWheelPassThrough()
+        {
+                using RegionSelectorForm form = CreateHeadlessForm(
+                        () => CreateBlankFrame(Width, Height),
+                        (_, _) => true);
+                nint wheelData = Marshal.AllocHGlobal(Marshal.SizeOf<MsllHookStructTest>());
+                try
+                {
+                        MsllHookStructTest data = new MsllHookStructTest
+                        {
+                                MouseData = PassMark << 16
+                        };
+                        Marshal.StructureToPtr(data, wheelData, false);
+                        bool swallowed = form.InvokeNativeWheelHookForTest(wheelData);
+                        bool pass = !swallowed && form.LastWheelInputTicksForTest > 0;
+                        return (pass, $"直接放行={!swallowed}，已记录滚轮时间={form.LastWheelInputTicksForTest > 0}");
+                }
+                finally
+                {
+                        Marshal.FreeHGlobal(wheelData);
+                }
+        }
 
 	private static (bool Pass, string Detail) ReverseBurst()
 	{
