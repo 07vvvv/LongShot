@@ -13,6 +13,13 @@ public sealed class CaptureHud : Form
 
 	public const string ReadyTitle = "滚动页面 · 单击结束";
 
+	internal readonly record struct HudLayout(
+		Size Size,
+		Rectangle Title,
+		Rectangle Status,
+		Rectangle Cancel,
+		Rectangle Done);
+
 	private readonly Label _title = new Label();
 
 	private readonly Label _status = new Label();
@@ -40,15 +47,13 @@ public sealed class CaptureHud : Form
 		TopMost = true;
 		BackColor = AppleTheme.Card;
 		KeyPreview = true;
-		AutoScaleMode = AutoScaleMode.Dpi;
+		AutoScaleMode = AutoScaleMode.None;
 		DoubleBuffered = true;
 		_title.Text = ReadyTitle;
 		_title.Font = AppleTheme.BodyFont;
 		_title.ForeColor = AppleTheme.Ink;
 		_title.AutoSize = false;
 		_title.AutoEllipsis = true;
-		_title.Size = new Size(228, 21);
-		_title.Location = new Point(16, 12);
 		_title.AccessibleName = "抓取状态";
 		_toolTip.SetToolTip(_title, ReadyTitle);
 		_status.Text = "1 段";
@@ -56,17 +61,16 @@ public sealed class CaptureHud : Form
 		_status.ForeColor = AppleTheme.Secondary;
 		_status.AutoSize = false;
 		_status.AutoEllipsis = true;
-		_status.Size = new Size(228, 18);
-		_status.Location = new Point(16, 38);
 		_status.AccessibleName = "抓取进度";
-		_done = CreateButton("完成", new Point(264, 20), new Size(72, 32), onDone, primary: true);
+		_done = CreateButton("完成", Rectangle.Empty, onDone, primary: true);
 		_done.AccessibleName = "完成截图";
-		_cancel = CreateButton("取消", new Point(350, 20), new Size(64, 32), onCancel ?? onDone, primary: false);
+		_cancel = CreateButton("取消", Rectangle.Empty, onCancel ?? onDone, primary: false);
 		_cancel.AccessibleName = "取消截图";
 		Controls.Add(_title);
 		Controls.Add(_status);
 		Controls.Add(_done);
 		Controls.Add(_cancel);
+		ApplyPreferredLayout();
 		KeyDown += (object? _, KeyEventArgs e) =>
 		{
 			if (e.KeyCode == Keys.Enter)
@@ -85,6 +89,7 @@ public sealed class CaptureHud : Form
 	protected override void OnHandleCreated(EventArgs e)
 	{
 		base.OnHandleCreated(e);
+		ApplyPreferredLayout();
 		ApplyRoundedRegion();
 		if (_excludeFromCapture)
 		{
@@ -95,7 +100,14 @@ public sealed class CaptureHud : Form
 	protected override void OnShown(EventArgs e)
 	{
 		base.OnShown(e);
+		ApplyPreferredLayout();
 		CaptureNative.ForceTopmost(Handle);
+	}
+
+	protected override void OnDpiChanged(DpiChangedEventArgs e)
+	{
+		base.OnDpiChanged(e);
+		ApplyPreferredLayout();
 	}
 
 	internal void CloseFromOwner()
@@ -123,13 +135,12 @@ public sealed class CaptureHud : Form
 		base.OnFormClosing(e);
 	}
 
-	private static Button CreateButton(string text, Point location, Size size, Action action, bool primary)
+	private static Button CreateButton(string text, Rectangle bounds, Action action, bool primary)
 	{
 		PillButton button = new PillButton
 		{
 			Text = text,
-			Location = location,
-			Size = size,
+			Bounds = bounds,
 			Font = AppleTheme.EmphFont,
 			CornerRadius = 9,
 			FillColor = primary ? AppleTheme.Accent : AppleTheme.Card,
@@ -140,6 +151,53 @@ public sealed class CaptureHud : Form
 		};
 		button.Click += (object? _, EventArgs _) => action();
 		return button;
+	}
+
+	internal Size PreferredHudSize => CalculateLayout(DeviceDpi).Size;
+
+	internal Rectangle DoneBoundsForTest => _done.Bounds;
+
+	internal Rectangle CancelBoundsForTest => _cancel.Bounds;
+
+	internal void ClickDoneForTest()
+	{
+		_done.PerformClick();
+	}
+
+	internal static HudLayout CalculateLayout(int dpi)
+	{
+		float scale = Math.Clamp(dpi, 96, 384) / 96f;
+		int Scale(int value) => Math.Max(1, (int)Math.Round(value * scale));
+		int width = Scale(HudWidth);
+		int height = Scale(HudHeight);
+		int margin = Scale(16);
+		int top = Scale(20);
+		int buttonHeight = Scale(32);
+		int doneWidth = Scale(72);
+		int cancelWidth = Scale(64);
+		int buttonGap = Scale(10);
+		int doneLeft = width - margin - doneWidth;
+		int cancelLeft = doneLeft - buttonGap - cancelWidth;
+		int labelWidth = Math.Max(Scale(96), cancelLeft - margin - Scale(12));
+		return new HudLayout(
+			new Size(width, height),
+			new Rectangle(margin, Scale(12), labelWidth, Scale(21)),
+			new Rectangle(margin, Scale(38), labelWidth, Scale(18)),
+			new Rectangle(cancelLeft, top, cancelWidth, buttonHeight),
+			new Rectangle(doneLeft, top, doneWidth, buttonHeight));
+	}
+
+	private void ApplyPreferredLayout()
+	{
+		HudLayout layout = CalculateLayout(DeviceDpi);
+		if (ClientSize != layout.Size)
+		{
+			ClientSize = layout.Size;
+		}
+		_title.Bounds = layout.Title;
+		_status.Bounds = layout.Status;
+		_cancel.Bounds = layout.Cancel;
+		_done.Bounds = layout.Done;
 	}
 
 	private void ApplyRoundedRegion()

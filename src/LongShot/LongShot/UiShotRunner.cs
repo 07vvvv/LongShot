@@ -78,15 +78,35 @@ internal static class UiShotRunner
 			Application.DoEvents();
 			form.PerformLayout();
 			SaveForm(form, "ui-tab-0-return.png");
-			using CaptureHud captureHud = new CaptureHud(() =>
-			{
-			}, null, excludeFromCapture: false);
+			int doneClicks = 0;
+			int cancelClicks = 0;
+			using CaptureHud captureHud = new CaptureHud(
+				() => doneClicks++,
+				() => cancelClicks++,
+				excludeFromCapture: false);
 			captureHud.SetBounds(100, 100, CaptureHud.HudWidth, CaptureHud.HudHeight);
 			captureHud.CreateControl();
+			Size hudSize = captureHud.PreferredHudSize;
+			captureHud.SetBounds(100, 100, hudSize.Width, hudSize.Height);
 			captureHud.UpdateStatus(12, 1834, 2, limitReached: false);
 			captureHud.PerformLayout();
 			PrepareOffscreen(captureHud);
 			VerifyNoForegroundHijack();
+			captureHud.ClickDoneForTest();
+			if (doneClicks != 1 || cancelClicks != 0)
+			{
+				throw new InvalidOperationException("浮层“完成”按钮点击没有触发完成回调。");
+			}
+			Rectangle hudClient = new Rectangle(Point.Empty, captureHud.ClientSize);
+			Rectangle cancelBounds = captureHud.CancelBoundsForTest;
+			Rectangle doneBounds = captureHud.DoneBoundsForTest;
+			if (!hudClient.Contains(cancelBounds)
+				|| !hudClient.Contains(doneBounds)
+				|| cancelBounds.Right > doneBounds.Left)
+			{
+				throw new InvalidOperationException("浮层按钮布局超出客户区或“完成”不在右侧。");
+			}
+			Console.WriteLine("  PASS：浮层“完成”按钮位于右侧、完整可见并可触发完成回调。");
 			SaveForm(captureHud, "hud-preview.png");
 			captureHud.Hide();
 		}

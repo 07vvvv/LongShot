@@ -1,6 +1,6 @@
 param(
     [string]$Repo = "07vvvv/LongShot",
-    [string]$Version = "1.4.2",
+    [string]$Version = "1.4.3",
     [string]$Tag = "",
     [switch]$SkipBuild,
     [switch]$SkipRelease

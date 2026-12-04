@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace LongShot;
 
@@ -30,6 +31,8 @@ internal static class CaptureNative
 
 	private const uint GaRoot = 2u;
 
+	private delegate bool EnumChildProc(nint hwnd, nint lParam);
+
 	[StructLayout(LayoutKind.Sequential)]
 	private struct MsllHookStruct
 	{
@@ -42,6 +45,18 @@ internal static class CaptureNative
 		public int Time;
 
 		public nint ExtraInfo;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	private struct WindowRect
+	{
+		public int Left;
+
+		public int Top;
+
+		public int Right;
+
+		public int Bottom;
 	}
 
 	[DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
@@ -75,6 +90,21 @@ public static extern bool SetCursorPos(int x, int y);
 
 	[DllImport("user32.dll")]
 	private static extern nint GetAncestor(nint hwnd, uint flags);
+
+	[DllImport("user32.dll")]
+	private static extern nint GetParent(nint hwnd);
+
+	[DllImport("user32.dll")]
+	private static extern bool EnumChildWindows(nint parent, EnumChildProc callback, nint lParam);
+
+	[DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetClassNameW")]
+	private static extern int GetClassName(nint hwnd, StringBuilder className, int maxCount);
+
+	[DllImport("user32.dll")]
+	private static extern bool IsWindowVisible(nint hwnd);
+
+	[DllImport("user32.dll")]
+	private static extern bool GetWindowRect(nint hwnd, out WindowRect rect);
 
 	[DllImport("user32.dll", SetLastError = true)]
 	private static extern bool PostMessage(nint hWnd, uint msg, nint wParam, nint lParam);
@@ -133,20 +163,100 @@ public static extern bool SetCursorPos(int x, int y);
 		{
 			return true;
 		}
-		nint target = WindowFromPoint(screenPoint);
-		if (target == IntPtr.Zero)
+		nint hit = WindowFromPoint(screenPoint);
+		if (hit == IntPtr.Zero)
 		{
 			return false;
 		}
 		long wheelState = ((long)(delta & 0xFFFF) << 16) & 0xFFFFFFFFL;
 		long location = ((long)(screenPoint.Y & 0xFFFF) << 16) | (uint)(screenPoint.X & 0xFFFF);
-		if (PostMessage(target, WmMouseWheel, (nint)wheelState, (nint)location))
+		nint browserTarget = FindBrowserAncestor(hit);
+		nint chromeTarget = FindChromeRenderTarget(hit, screenPoint, browserTarget);
+		if (chromeTarget != IntPtr.Zero
+			&& PostMessage(chromeTarget, WmMouseWheel, (nint)wheelState, (nint)location))
 		{
 			return true;
 		}
-		nint root = GetAncestor(target, GaRoot);
+		if (browserTarget != IntPtr.Zero
+			&& browserTarget != hit
+			&& PostMessage(browserTarget, WmMouseWheel, (nint)wheelState, (nint)location))
+		{
+			return true;
+		}
+		if (PostMessage(hit, WmMouseWheel, (nint)wheelState, (nint)location))
+		{
+			return true;
+		}
+		nint root = GetAncestor(hit, GaRoot);
 		return root != IntPtr.Zero
-			&& root != target
+			&& root != hit
 			&& PostMessage(root, WmMouseWheel, (nint)wheelState, (nint)location);
+	}
+
+	private static nint FindChromeRenderTarget(nint hit, Point screenPoint, nint browserTarget)
+	{
+		string hitClass = GetWindowClass(hit);
+		if (string.Equals(hitClass, "Chrome_RenderWidgetHostHWND", StringComparison.Ordinal))
+		{
+			return hit;
+		}
+		if (browserTarget == IntPtr.Zero
+			&& !string.Equals(hitClass, "Intermediate D3D Window", StringComparison.Ordinal))
+		{
+			return IntPtr.Zero;
+		}
+		nint root = GetAncestor(hit, GaRoot);
+		if (root == IntPtr.Zero)
+		{
+			root = hit;
+		}
+		nint best = IntPtr.Zero;
+		long bestArea = long.MaxValue;
+		EnumChildWindows(root, delegate(nint hwnd, nint _)
+		{
+			if (!IsWindowVisible(hwnd)
+				|| !string.Equals(GetWindowClass(hwnd), "Chrome_RenderWidgetHostHWND", StringComparison.Ordinal)
+				|| !GetWindowRect(hwnd, out WindowRect rect))
+			{
+				return true;
+			}
+			Rectangle bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+			if (!bounds.Contains(screenPoint))
+			{
+				return true;
+			}
+			long area = (long)bounds.Width * bounds.Height;
+			if (area < bestArea)
+			{
+				bestArea = area;
+				best = hwnd;
+			}
+			return true;
+		}, IntPtr.Zero);
+		return best;
+	}
+
+	private static nint FindBrowserAncestor(nint hit)
+	{
+		nint current = hit;
+		for (int depth = 0; depth < 8 && current != IntPtr.Zero; depth++)
+		{
+			string className = GetWindowClass(current);
+			if (string.Equals(className, "Chrome_WidgetWin_1", StringComparison.Ordinal)
+				|| string.Equals(className, "CefBrowserWindow", StringComparison.Ordinal))
+			{
+				return current;
+			}
+			current = GetParent(current);
+		}
+		return IntPtr.Zero;
+	}
+
+	private static string GetWindowClass(nint hwnd)
+	{
+		StringBuilder className = new StringBuilder(256);
+		return GetClassName(hwnd, className, className.Capacity) > 0
+			? className.ToString()
+			: string.Empty;
 	}
 }

@@ -116,6 +116,14 @@ internal static class DataTestRunner
 			}
 
 			total++;
+			bool hudLayout = CheckHudLayout();
+			Report("浮层完成按钮在高 DPI 下完整位于右侧", hudLayout);
+			if (hudLayout)
+			{
+				passed++;
+			}
+
+			total++;
 			bool hudCloseGuard = CaptureHud.ShouldBlockUserClose(CloseReason.UserClosing, allowClose: false)
 				&& !CaptureHud.ShouldBlockUserClose(CloseReason.UserClosing, allowClose: true)
 				&& !CaptureHud.ShouldBlockUserClose(CloseReason.ApplicationExitCall, allowClose: false);
@@ -332,6 +340,26 @@ internal static class DataTestRunner
 		{
 			Marshal.FreeHGlobal(data);
 		}
+	}
+
+	private static bool CheckHudLayout()
+	{
+		foreach (int dpi in new int[] { 96, 120, 144, 168, 192 })
+		{
+			CaptureHud.HudLayout layout = CaptureHud.CalculateLayout(dpi);
+			Rectangle client = new Rectangle(Point.Empty, layout.Size);
+			if (!client.Contains(layout.Title)
+				|| !client.Contains(layout.Status)
+				|| !client.Contains(layout.Cancel)
+				|| !client.Contains(layout.Done)
+				|| layout.Cancel.Right > layout.Done.Left
+				|| layout.Done.Right > layout.Size.Width
+				|| layout.Title.Right > layout.Cancel.Left)
+			{
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private static void Report(string name, bool passed)

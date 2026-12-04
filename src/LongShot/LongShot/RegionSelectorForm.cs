@@ -905,9 +905,14 @@ public sealed class RegionSelectorForm : Form
 	private void ShowHud()
 	{
 		CloseHud();
-		(int X, int Y) tuple = PlaceHud();
+		Size logicalSize = new Size(CaptureHud.HudWidth, CaptureHud.HudHeight);
+		(int X, int Y) initial = PlaceHud(logicalSize);
 		_hud = new CaptureHud(FinishCapture, CancelCapture, _settings.ExcludeHudFromCapture);
-		_hud.SetBounds(tuple.X, tuple.Y, CaptureHud.HudWidth, CaptureHud.HudHeight);
+		_hud.SetBounds(initial.X, initial.Y, logicalSize.Width, logicalSize.Height);
+		_hud.CreateControl();
+		Size hudSize = _hud.PreferredHudSize;
+		(int X, int Y) final = PlaceHud(hudSize);
+		_hud.SetBounds(final.X, final.Y, hudSize.Width, hudSize.Height);
 		_hud.Show();
 		int maxLeft = Math.Max(Bounds.Left + 8, Bounds.Right - _hud.Width - 8);
 		int maxTop = Math.Max(Bounds.Top + 8, Bounds.Bottom - _hud.Height - 8);
@@ -932,21 +937,21 @@ public sealed class RegionSelectorForm : Form
 		}
 	}
 
-	private (int X, int Y) PlaceHud()
+	private (int X, int Y) PlaceHud(Size hudSize)
 	{
-		int val = _selection.X + (_selection.Width - CaptureHud.HudWidth) / 2 + Bounds.Left;
-		val = Math.Max(Bounds.Left + 8, Math.Min(val, Bounds.Right - CaptureHud.HudWidth - 8));
-		int num = _selection.Y - CaptureHud.HudHeight - 12 + Bounds.Top;
+		int val = _selection.X + (_selection.Width - hudSize.Width) / 2 + Bounds.Left;
+		val = Math.Max(Bounds.Left + 8, Math.Min(val, Bounds.Right - hudSize.Width - 8));
+		int num = _selection.Y - hudSize.Height - 12 + Bounds.Top;
 		if (num >= Bounds.Top + 8)
 		{
 			return (X: val, Y: num);
 		}
 		int num2 = _selection.Bottom + 12 + Bounds.Top;
-		if (num2 + CaptureHud.HudHeight <= Bounds.Bottom - 8)
+		if (num2 + hudSize.Height <= Bounds.Bottom - 8)
 		{
 			return (X: val, Y: num2);
 		}
-		return (X: Bounds.Right - CaptureHud.HudWidth - 16, Y: Bounds.Bottom - CaptureHud.HudHeight - 16);
+		return (X: Bounds.Right - hudSize.Width - 16, Y: Bounds.Bottom - hudSize.Height - 16);
 	}
 
 	private void GrabOnce()
