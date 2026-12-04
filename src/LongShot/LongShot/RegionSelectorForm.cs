@@ -611,13 +611,13 @@ public sealed class RegionSelectorForm : Form
 				{
 					RememberWheelTarget();
 					_wheelBoostUntilTicks = DateTime.UtcNow.AddMilliseconds(WheelBoostMilliseconds).Ticks;
-					_lastWheelInputTicks = Environment.TickCount64;
 					if (_replayWheelForTest || SuppressWheelPlaybackForTest)
 					{
 						_wheelQueue.Enqueue(delta);
 						QueueWheelPump();
 						return new IntPtr(1);
 					}
+					_lastWheelInputTicks = Environment.TickCount64;
 					_hud?.SetTitle("正在跟随滚动…");
 					QueueNativeWheelCapture();
 					return CaptureNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
