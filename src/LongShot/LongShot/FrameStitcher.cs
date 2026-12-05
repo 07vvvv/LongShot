@@ -59,6 +59,12 @@ public static class FrameStitcher
 
 	private const double PeriodicSearchExactCeiling = 0.25;
 
+	private const double ProfilePixelConfirmCeiling = 2.0;
+
+	private const double ProfilePixelConfirmMargin = 4.0;
+
+	private const double ProfileCandidateConfirmCeiling = 0.05;
+
 	private static int MinOverlapFor(int h)
 	{
 		return Math.Max(24, h / 8);
@@ -1353,36 +1359,23 @@ public static class FrameStitcher
 		}
 		double[] prevMeans = RowMeans(prev, w, h);
 		double[] nextMeans = RowMeans(next, w, h);
+		double[] differences = new double[h];
 		List<(int Dh, double Score, int Matches)> candidates = new List<(int Dh, double Score, int Matches)>(max - min + 1);
 		for (int dh = min; dh <= max; dh++)
 		{
-			int shift = Math.Abs(dh);
-			int overlap = contentRows - shift;
-			if (overlap < MinOverlapFor(contentRows))
+			var scored = ScoreRowProfileRange(
+				prevMeans,
+				nextMeans,
+				contentTop,
+				contentBottom,
+				dh,
+				differences);
+			if (scored.Score == double.MaxValue)
 			{
 				continue;
 			}
-			int prevStart = contentTop + ((dh >= 0) ? shift : 0);
-			int nextStart = contentTop + ((dh < 0) ? shift : 0);
-			double[] differences = new double[overlap];
-			int matches = 0;
-			for (int row = 0; row < overlap; row++)
-			{
-				double difference = Math.Abs(prevMeans[prevStart + row] - nextMeans[nextStart + row]);
-				differences[row] = difference;
-				if (difference <= 1.5)
-				{
-					matches++;
-				}
-			}
-			Array.Sort(differences);
-			int kept = Math.Max(1, (int)Math.Ceiling((double)differences.Length * 0.65));
-			double sum = 0.0;
-			for (int row = 0; row < kept; row++)
-			{
-				sum += differences[row];
-			}
-			double score = differences[kept - 1] * 0.75 + (sum / (double)kept) * 0.25;
+			double score = scored.Score;
+			int matches = scored.Matches;
 			candidates.Add((dh, score, matches));
 		}
 		if (candidates.Count == 0)
@@ -1457,12 +1450,149 @@ public static class FrameStitcher
 					{
 						Console.WriteLine($"TRACE profile ambiguous best={best.Dh} other={candidate.Dh} scores={best.Score:F2}/{candidate.Score:F2}");
 					}
+					if (TryConfirmProfileByPixels(
+						prev,
+						next,
+						w,
+						h,
+						candidates,
+						best,
+						contentRows,
+						out int confirmedDh,
+						out double confirmedScore))
+					{
+						return (Found: true, Dh: confirmedDh, Score: confirmedScore);
+					}
 					ambiguous = true;
 					return (Found: false, Dh: best.Dh, Score: best.Score);
 				}
 			}
 		}
 		return (Found: true, Dh: best.Dh, Score: best.Score);
+	}
+
+	private static bool TryConfirmProfileByPixels(
+		byte[] prev,
+		byte[] next,
+		int w,
+		int h,
+		List<(int Dh, double Score, int Matches)> candidates,
+		(int Dh, double Score, int Matches) best,
+		int contentRows,
+		out int confirmedDh,
+		out double confirmedScore)
+	{
+		confirmedDh = 0;
+		confirmedScore = double.MaxValue;
+		double secondScore = double.MaxValue;
+		int checkedCandidates = 0;
+		int structureStep = ((w > 512) ? 4 : 2);
+		int compareColumnStep = ((w > 1024) ? 4 : 2);
+		bool[] prevStructure = BuildStructureMask(prev, w, h, structureStep);
+		bool[] nextStructure = BuildStructureMask(next, w, h, structureStep);
+		foreach (var candidate in candidates)
+		{
+			if (Math.Abs(candidate.Dh - best.Dh) > 2
+				&& candidate.Score > best.Score + RowProfileAmbiguityMargin)
+			{
+				continue;
+			}
+			if (candidate.Score > ProfileCandidateConfirmCeiling)
+			{
+				continue;
+			}
+			if (!HasEnoughRowProfile(candidate, contentRows))
+			{
+				continue;
+			}
+			int overlap = h - Math.Abs(candidate.Dh);
+			int structuredRows = 0;
+			double pixelScore = StructuredRowDifference(
+				prev,
+				next,
+				w,
+				h,
+				candidate.Dh,
+				1,
+				compareColumnStep,
+				prevStructure,
+				nextStructure,
+				ref structuredRows);
+			if (structuredRows < Math.Max(4, overlap / 200))
+			{
+				continue;
+			}
+			if (pixelScore < confirmedScore)
+			{
+				secondScore = confirmedScore;
+				confirmedScore = pixelScore;
+				confirmedDh = candidate.Dh;
+			}
+			else if (pixelScore < secondScore)
+			{
+				secondScore = pixelScore;
+			}
+			checkedCandidates++;
+			if (checkedCandidates >= 6)
+			{
+				break;
+			}
+		}
+		if (checkedCandidates == 0 || confirmedScore > ProfilePixelConfirmCeiling)
+		{
+			return false;
+		}
+		if (checkedCandidates == 1)
+		{
+			return true;
+		}
+		return secondScore >= confirmedScore + ProfilePixelConfirmMargin;
+	}
+
+	private static double StructuredRowDifference(
+		byte[] prev,
+		byte[] next,
+		int w,
+		int h,
+		int dh,
+		int rowStep,
+		int columnStep,
+		bool[] prevStructure,
+		bool[] nextStructure,
+		ref int structuredRows)
+	{
+		int shift = Math.Abs(dh);
+		int overlap = h - shift;
+		if (overlap < MinOverlapFor(h))
+		{
+			return double.MaxValue;
+		}
+		int prevStart = (dh >= 0) ? shift : 0;
+		int nextStart = (dh < 0) ? shift : 0;
+		long total = 0L;
+		int samples = 0;
+		for (int row = 0; row < overlap; row += rowStep)
+		{
+			int prevRow = row + prevStart;
+			int nextRow = row + nextStart;
+			if (!prevStructure[prevRow] || !nextStructure[nextRow])
+			{
+				continue;
+			}
+			structuredRows++;
+			int prevOffset = prevRow * w;
+			int nextOffset = nextRow * w;
+			for (int column = 0; column < w; column += columnStep)
+			{
+				total += Math.Abs(prev[prevOffset + column] - next[nextOffset + column]);
+				samples++;
+			}
+		}
+		if (samples == 0)
+		{
+			return double.MaxValue;
+		}
+		return (double)total / (double)samples;
 	}
 
 	private static void TrimDynamicProfileEdges(
@@ -1524,6 +1654,110 @@ public static class FrameStitcher
 		int overlap = contentRows - Math.Abs(candidate.Dh);
 		return overlap >= MinOverlapFor(contentRows)
 			&& candidate.Matches >= Math.Max(8, overlap / 25);
+	}
+
+	private static (double Score, int Matches) ScoreRowProfileRange(
+		double[] prevMeans,
+		double[] nextMeans,
+		int contentTop,
+		int contentBottom,
+		int dh,
+		double[] differences)
+	{
+		int contentRows = contentBottom - contentTop;
+		int shift = Math.Abs(dh);
+		int overlap = contentRows - shift;
+		if (overlap < MinOverlapFor(contentRows))
+		{
+			return (double.MaxValue, 0);
+		}
+		int prevStart = contentTop + ((dh >= 0) ? shift : 0);
+		int nextStart = contentTop + ((dh < 0) ? shift : 0);
+		int matches = 0;
+		for (int row = 0; row < overlap; row++)
+		{
+			double difference = Math.Abs(prevMeans[prevStart + row] - nextMeans[nextStart + row]);
+			differences[row] = difference;
+			if (difference <= 1.5)
+			{
+				matches++;
+			}
+		}
+		int kept = Math.Max(1, (int)Math.Ceiling((double)overlap * 0.65));
+		SelectKth(differences, 0, overlap - 1, kept - 1);
+		double sum = 0.0;
+		for (int index = 0; index < kept; index++)
+		{
+			sum += differences[index];
+		}
+		double percentile = differences[kept - 1];
+		double score = percentile * 0.75 + (sum / (double)overlap) * 0.25;
+		return (score, matches);
+	}
+
+	private static void SelectKth(double[] values, int left, int right, int k)
+	{
+		int guard = 0;
+		int guardLimit = Math.Max(32, (right - left + 1) * 2);
+		while (left < right)
+		{
+			if (right - left < 16 || ++guard > guardLimit)
+			{
+				Array.Sort(values, left, right - left + 1);
+				return;
+			}
+			double pivot = MedianOfThree(values[left], values[left + (right - left) / 2], values[right]);
+			int low = left;
+			int high = right;
+			while (low <= high)
+			{
+				while (values[low] < pivot)
+				{
+					low++;
+				}
+				while (values[high] > pivot)
+				{
+					high--;
+				}
+				if (low <= high)
+				{
+					double swap = values[low];
+					values[low] = values[high];
+					values[high] = swap;
+					low++;
+					high--;
+				}
+			}
+			if (k <= high)
+			{
+				right = high;
+			}
+			else if (k >= low)
+			{
+				left = low;
+			}
+			else
+			{
+				return;
+			}
+		}
+	}
+
+	private static double MedianOfThree(double first, double second, double third)
+	{
+		if (first < second)
+		{
+			if (second < third)
+			{
+				return second;
+			}
+			return (first < third) ? third : first;
+		}
+		if (first < third)
+		{
+			return first;
+		}
+		return (second < third) ? third : second;
 	}
 
 	private static double[] RowMeans(byte[] pixels, int w, int h)

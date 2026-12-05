@@ -44,6 +44,7 @@ internal static class HeadlessCaptureTestRunner
                 RunCase("原生滚轮跟随", NativeWheelFollow, ref passed, ref failed);
                 RunCase("原生滚轮直接放行", NativeWheelPassThrough, ref passed, ref failed);
                 RunCase("原生滚轮持续动画超时", NativeUnstableFailsClosed, ref passed, ref failed);
+                RunCase("原生滚轮持续动画静稳后完成", NativeAnimatedBandFinishes, ref passed, ref failed);
                 RunCase("原生滚轮连续抓帧失败", NativeCaptureFailureFailsClosed, ref passed, ref failed);
                 RunCase("原生抓帧缓冲区复用", NativeFramePoolReuse, ref passed, ref failed);
 		RunCase("快速滚动反向", ReverseBurst, ref passed, ref failed);
@@ -282,6 +283,49 @@ internal static class HeadlessCaptureTestRunner
                         && message.Contains("连续抓帧失败", StringComparison.Ordinal)
                         && watch.ElapsedMilliseconds < 5000;
                 return (pass, $"{watch.ElapsedMilliseconds} ms 内停止，抓取中={form.IsCapturing}，提示=“{message}”");
+        }
+
+        private static (bool Pass, string Detail) NativeAnimatedBandFinishes()
+        {
+                SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 20201);
+                int frameIndex = 0;
+                ScreenFrame AnimatedFrame()
+                {
+                        ScreenFrame frame = page.Slice(0, Height);
+                        int bandTop = Height - Math.Max(32, Height / 4);
+                        uint state = (uint)(20201 + frameIndex++ * 7919);
+                        for (int row = bandTop; row < Height; row++)
+                        {
+                                for (int column = 0; column < Width; column++)
+                                {
+                                        state = state * 1664525u + 1013904223u;
+                                        byte value = (byte)(state >> 24);
+                                        int index = row * Width + column;
+                                        frame.Gray[index] = value;
+                                        frame.Pixels[index] = -16777216 | (value << 16) | (value << 8) | value;
+                                }
+                        }
+                        return frame;
+                }
+                using RegionSelectorForm form = CreateHeadlessForm(AnimatedFrame, (_, _) => true);
+                Stopwatch watch = Stopwatch.StartNew();
+                SynchronizationContext? previous = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(null);
+                try
+                {
+                        form.PumpNativeWheelCaptureForTestAsync().GetAwaiter().GetResult();
+                }
+                finally
+                {
+                        SynchronizationContext.SetSynchronizationContext(previous);
+                        form.EndHeadlessCaptureForTest();
+                }
+                watch.Stop();
+                bool pass = !form.IsCapturing
+                        && !form.IncompleteForTest
+                        && form.HasContentForTest
+                        && watch.ElapsedMilliseconds < 5000;
+                return (pass, $"{watch.ElapsedMilliseconds} ms 内完成，抓取中={form.IsCapturing}，不完整={form.IncompleteForTest}");
         }
 
         private static ScreenFrame CreateNoiseFrame(int width, int height, int seed)

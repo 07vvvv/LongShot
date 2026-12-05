@@ -143,7 +143,8 @@ public static class ScreenGrabber
 	{
 		ValidatePixelLimit(rect, maxPixels);
 		long pixels = (long)rect.Width * (long)rect.Height;
-		long estimatedBytes = pixels * 24L + Math.Max(0L, maxPixels) * 8L;
+		long effectiveMaxPixels = Math.Max(1000000L, maxPixels);
+		long estimatedBytes = pixels * 24L + effectiveMaxPixels * 8L;
 		long availableBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
 		if (availableBytes > 0)
 		{

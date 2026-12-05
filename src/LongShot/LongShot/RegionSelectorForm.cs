@@ -43,6 +43,8 @@ public sealed class RegionSelectorForm : Form
 
 	private const int WheelStableComparisonsRequired = 2;
 
+	private const int WheelAmbiguousStableComparisons = 6;
+
 	private const int WheelSettleQuietMilliseconds = 140;
 
 	private const int WheelFinishSettleQuietMilliseconds = 220;
@@ -129,11 +131,11 @@ public sealed class RegionSelectorForm : Form
 
 	private bool _wheelTargetReady;
 
-	private bool _capturing;
+	private volatile bool _capturing;
 
-	private bool _finishStarted;
+	private volatile bool _finishStarted;
 
-	private bool _finishAfterWheelQueue;
+	private volatile bool _finishAfterWheelQueue;
 
 	private bool _wheelPumpRunning;
 
@@ -171,7 +173,7 @@ public sealed class RegionSelectorForm : Form
 
 	private long _lastWheelInputTicks;
 
-	private bool _nativeWheelCaptureRunning;
+	private volatile bool _nativeWheelCaptureRunning;
 
 	private bool _replayWheelForTest;
 
@@ -318,8 +320,8 @@ public sealed class RegionSelectorForm : Form
 
 	internal Task PumpNativeWheelCaptureForTestAsync()
 	{
-		_lastWheelInputTicks = Environment.TickCount64;
-		int runId = ++_wheelPumpRunId;
+		Interlocked.Exchange(ref _lastWheelInputTicks, Environment.TickCount64);
+		int runId = Interlocked.Increment(ref _wheelPumpRunId);
 		_nativeWheelCaptureRunning = true;
 		return PumpNativeWheelCaptureAsync(runId);
 	}
@@ -338,7 +340,7 @@ public sealed class RegionSelectorForm : Form
 		}
 	}
 
-	internal long LastWheelInputTicksForTest => _lastWheelInputTicks;
+	internal long LastWheelInputTicksForTest => Interlocked.Read(ref _lastWheelInputTicks);
 
 	internal ScreenFrame RentNativeFrameForTest(ScreenFrame? excludeA, ScreenFrame? excludeB)
 	{
@@ -397,8 +399,8 @@ public sealed class RegionSelectorForm : Form
 		_incompleteMessage = null;
 		_resultRaised = false;
 		_lastMovementUtc = DateTime.UtcNow;
-		_wheelBoostUntilTicks = 0L;
-		_lastWheelInputTicks = 0L;
+		Interlocked.Exchange(ref _wheelBoostUntilTicks, 0L);
+		Interlocked.Exchange(ref _lastWheelInputTicks, 0L);
 		_completionWarning = null;
 	}
 
@@ -619,14 +621,16 @@ public sealed class RegionSelectorForm : Form
 				if (parsed)
 				{
 					RememberWheelTarget();
-					_wheelBoostUntilTicks = DateTime.UtcNow.AddMilliseconds(WheelBoostMilliseconds).Ticks;
+					Interlocked.Exchange(
+						ref _wheelBoostUntilTicks,
+						DateTime.UtcNow.AddMilliseconds(WheelBoostMilliseconds).Ticks);
 					if (_replayWheelForTest || SuppressWheelPlaybackForTest)
 					{
 						_wheelQueue.Enqueue(delta);
 						QueueWheelPump();
 						return new IntPtr(1);
 					}
-					_lastWheelInputTicks = Environment.TickCount64;
+					Interlocked.Exchange(ref _lastWheelInputTicks, Environment.TickCount64);
 					_hud?.SetTitle("正在跟随滚动…");
 					QueueNativeWheelCapture();
 					return CaptureNative.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
@@ -746,7 +750,7 @@ public sealed class RegionSelectorForm : Form
 		}
 		_nativeWheelCaptureRunning = true;
 		_completionWarning = null;
-		int runId = ++_wheelPumpRunId;
+		int runId = Interlocked.Increment(ref _wheelPumpRunId);
 		try
 		{
 			BeginInvoke(new Action(async delegate
@@ -781,7 +785,7 @@ public sealed class RegionSelectorForm : Form
 		{
 			while (IsWheelPumpActive(runId))
 			{
-				long sinceWheel = Environment.TickCount64 - _lastWheelInputTicks;
+				long sinceWheel = Environment.TickCount64 - Interlocked.Read(ref _lastWheelInputTicks);
 				bool finishing = _finishAfterWheelQueue;
 				bool idle = finishing || sinceWheel >= NativeWheelQuietMilliseconds;
 				if (idle)
@@ -878,28 +882,42 @@ public sealed class RegionSelectorForm : Form
 							break;
 						}
 					}
-					if (Environment.TickCount64 - lastAlignedTick > 2500)
+					if ((movingNow || !idle) && Environment.TickCount64 - lastAlignedTick > 2500)
 					{
 						_accumulator.MarkIncomplete();
 						AbortForIncomplete(IncompleteOnMiss);
 						break;
 					}
-					stableFrames = 0;
-					_skipped++;
-					if (movingNow)
+					if (idle && priorSample != null && !movingNow)
 					{
+						stableFrames++;
 						_missStreak = 0;
-						_hud?.SetTitle("正在跟随滚动…");
+						_hud?.SetTitle("正在确认最终画面…");
+						if (stableFrames >= NativeWheelStableFramesToFinish)
+						{
+							completed = true;
+							break;
+						}
 					}
 					else
 					{
-						_missStreak++;
-						_hud?.SetTitle(AlignmentWarning);
-						if (idle && _missStreak >= NativeWheelMaxConsecutiveMisses)
+						stableFrames = 0;
+						_skipped++;
+						if (movingNow)
 						{
-							_accumulator.MarkIncomplete();
-							AbortForIncomplete(IncompleteOnMiss);
-							break;
+							_missStreak = 0;
+							_hud?.SetTitle("正在跟随滚动…");
+						}
+						else
+						{
+							_missStreak++;
+							_hud?.SetTitle(AlignmentWarning);
+							if (idle && _missStreak >= NativeWheelMaxConsecutiveMisses)
+							{
+								_accumulator.MarkIncomplete();
+								AbortForIncomplete(IncompleteOnMiss);
+								break;
+							}
 						}
 					}
 					UpdateHud();
@@ -977,7 +995,7 @@ public sealed class RegionSelectorForm : Form
 
 	private void ResetWheelQueueState()
 	{
-		_wheelPumpRunId++;
+		Interlocked.Increment(ref _wheelPumpRunId);
 		_wheelQueue.Clear();
 		_finishAfterWheelQueue = false;
 		_wheelPumpRunning = false;
@@ -1081,7 +1099,7 @@ public sealed class RegionSelectorForm : Form
 		{
 			return;
 		}
-		int runId = ++_wheelPumpRunId;
+		int runId = Interlocked.Increment(ref _wheelPumpRunId);
 		_wheelPumpRunning = true;
 		_timer.Stop();
 		try
@@ -1725,7 +1743,10 @@ public sealed class RegionSelectorForm : Form
 					{
 						return (Frame: sample, Outcome: SettledFrameOutcome.Captured);
 					}
-					stableComparisons = 0;
+					if (stableComparisons >= WheelAmbiguousStableComparisons)
+					{
+						return (Frame: sample, Outcome: SettledFrameOutcome.Captured);
+					}
 				}
 			}
 			else
@@ -2071,7 +2092,7 @@ public sealed class RegionSelectorForm : Form
 			SetTimerInterval(_settings.CompatibilityIntervalMs);
 			return;
 		}
-		bool wheelActive = DateTime.UtcNow.Ticks < _wheelBoostUntilTicks;
+		bool wheelActive = DateTime.UtcNow.Ticks < Interlocked.Read(ref _wheelBoostUntilTicks);
 		bool recentlyMoved = DateTime.UtcNow - _lastMovementUtc < TimeSpan.FromMilliseconds(700);
 		SetTimerInterval(moved || wheelActive || recentlyMoved ? ActiveCaptureIntervalMs : IdleCaptureIntervalMs);
 	}
@@ -2131,7 +2152,7 @@ public sealed class RegionSelectorForm : Form
 			_finishAfterWheelQueue = true;
 			_timer.Stop();
 			_hud?.SetTitle("正在确认最终画面…");
-			if (_lastWheelInputTicks > 0)
+			if (Interlocked.Read(ref _lastWheelInputTicks) > 0)
 			{
 				if (!QueueNativeWheelCapture())
 				{
