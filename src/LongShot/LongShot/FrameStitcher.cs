@@ -1457,7 +1457,8 @@ public static class FrameStitcher
 						h,
 						candidates,
 						best,
-						contentRows,
+						contentTop,
+						contentBottom,
 						out int confirmedDh,
 						out double confirmedScore))
 					{
@@ -1478,7 +1479,8 @@ public static class FrameStitcher
 		int h,
 		List<(int Dh, double Score, int Matches)> candidates,
 		(int Dh, double Score, int Matches) best,
-		int contentRows,
+		int contentTop,
+		int contentBottom,
 		out int confirmedDh,
 		out double confirmedScore)
 	{
@@ -1486,6 +1488,7 @@ public static class FrameStitcher
 		confirmedScore = double.MaxValue;
 		double secondScore = double.MaxValue;
 		int checkedCandidates = 0;
+		int contentRows = contentBottom - contentTop;
 		int structureStep = ((w > 512) ? 4 : 2);
 		int compareColumnStep = ((w > 1024) ? 4 : 2);
 		bool[] prevStructure = BuildStructureMask(prev, w, h, structureStep);
@@ -1505,13 +1508,19 @@ public static class FrameStitcher
 			{
 				continue;
 			}
-			int overlap = h - Math.Abs(candidate.Dh);
+			int overlap = contentRows - Math.Abs(candidate.Dh);
+			if (overlap < MinOverlapFor(contentRows))
+			{
+				continue;
+			}
 			int structuredRows = 0;
 			double pixelScore = StructuredRowDifference(
 				prev,
 				next,
 				w,
 				h,
+				contentTop,
+				contentBottom,
 				candidate.Dh,
 				1,
 				compareColumnStep,
@@ -1554,6 +1563,8 @@ public static class FrameStitcher
 		byte[] next,
 		int w,
 		int h,
+		int contentTop,
+		int contentBottom,
 		int dh,
 		int rowStep,
 		int columnStep,
@@ -1562,13 +1573,14 @@ public static class FrameStitcher
 		ref int structuredRows)
 	{
 		int shift = Math.Abs(dh);
-		int overlap = h - shift;
-		if (overlap < MinOverlapFor(h))
+		int contentRows = contentBottom - contentTop;
+		int overlap = contentRows - shift;
+		if (overlap < MinOverlapFor(contentRows))
 		{
 			return double.MaxValue;
 		}
-		int prevStart = (dh >= 0) ? shift : 0;
-		int nextStart = (dh < 0) ? shift : 0;
+		int prevStart = contentTop + ((dh >= 0) ? shift : 0);
+		int nextStart = contentTop + ((dh < 0) ? shift : 0);
 		long total = 0L;
 		int samples = 0;
 		for (int row = 0; row < overlap; row += rowStep)
