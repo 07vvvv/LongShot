@@ -27,7 +27,7 @@ public static class ScreenGrabber
 		{
 			throw new ArgumentException("选区为空", "rect");
 		}
-		ValidateSize(rect, maxPixels);
+		ValidatePixelLimit(rect, maxPixels);
 		int width = rect.Width;
 		int height = rect.Height;
 		lock (BufferGate)
@@ -35,6 +35,31 @@ public static class ScreenGrabber
 			Bitmap bitmap = EnsureBuffer(width, height);
 			_bufferGraphics!.CopyFromScreen(rect.Left, rect.Top, 0, 0, rect.Size, CopyPixelOperation.SourceCopy);
 			return DecodeBitmap(bitmap);
+		}
+	}
+
+	internal static void GrabInto(Rectangle rect, long maxPixels, ScreenFrame target)
+	{
+		if (rect.Width <= 0 || rect.Height <= 0)
+		{
+			throw new ArgumentException("选区为空", nameof(rect));
+		}
+		ValidatePixelLimit(rect, maxPixels);
+		int width = rect.Width;
+		int height = rect.Height;
+		int expected = width * height;
+		if (target.Width != width
+			|| target.Height != height
+			|| target.Pixels.Length != expected
+			|| target.Gray.Length != expected)
+		{
+			throw new ArgumentException("目标帧尺寸与选区不一致。", nameof(target));
+		}
+		lock (BufferGate)
+		{
+			Bitmap bitmap = EnsureBuffer(width, height);
+			_bufferGraphics!.CopyFromScreen(rect.Left, rect.Top, 0, 0, rect.Size, CopyPixelOperation.SourceCopy);
+			DecodeBitmapInto(bitmap, target);
 		}
 	}
 
@@ -57,8 +82,32 @@ public static class ScreenGrabber
 	{
 		int width = bitmap.Width;
 		int height = bitmap.Height;
-		int[] pixels = new int[width * height];
-		byte[] gray = new byte[width * height];
+		int length = width * height;
+		ScreenFrame frame = new ScreenFrame
+		{
+			Width = width,
+			Height = height,
+			Pixels = GC.AllocateUninitializedArray<int>(length),
+			Gray = GC.AllocateUninitializedArray<byte>(length)
+		};
+		DecodeBitmapInto(bitmap, frame);
+		return frame;
+	}
+
+	internal static void DecodeBitmapInto(Bitmap bitmap, ScreenFrame frame)
+	{
+		int width = bitmap.Width;
+		int height = bitmap.Height;
+		int expected = width * height;
+		if (frame.Width != width
+			|| frame.Height != height
+			|| frame.Pixels.Length != expected
+			|| frame.Gray.Length != expected)
+		{
+			throw new ArgumentException("目标帧尺寸与位图不一致。", nameof(frame));
+		}
+		int[] pixels = frame.Pixels;
+		byte[] gray = frame.Gray;
 		BitmapData bitmapData = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
 		try
 		{
@@ -88,23 +137,13 @@ public static class ScreenGrabber
 		{
 			bitmap.UnlockBits(bitmapData);
 		}
-		return new ScreenFrame
-		{
-			Width = width,
-			Height = height,
-			Gray = gray,
-			Pixels = pixels
-		};
 	}
 
 	public static void ValidateSize(Rectangle rect, long maxPixels)
 	{
+		ValidatePixelLimit(rect, maxPixels);
 		long pixels = (long)rect.Width * (long)rect.Height;
-		if (pixels > Math.Max(1000000L, maxPixels))
-		{
-			throw new InvalidOperationException($"选区为 {rect.Width}×{rect.Height}（{pixels:N0} 像素），超过当前上限 {maxPixels:N0} 像素。请缩小选区或在设置中提高上限。");
-		}
-		long estimatedBytes = pixels * 10L;
+		long estimatedBytes = pixels * 24L + Math.Max(0L, maxPixels) * 8L;
 		long availableBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
 		if (availableBytes > 0)
 		{
@@ -113,6 +152,15 @@ public static class ScreenGrabber
 			{
 				throw new InvalidOperationException($"选区为 {rect.Width}×{rect.Height}，预计至少需要 {estimatedBytes / 1048576L} MB 临时内存，当前可用余量不足。请缩小选区或关闭其他占用内存的程序。");
 			}
+		}
+	}
+
+	private static void ValidatePixelLimit(Rectangle rect, long maxPixels)
+	{
+		long pixels = (long)rect.Width * (long)rect.Height;
+		if (pixels > Math.Max(1000000L, maxPixels))
+		{
+			throw new InvalidOperationException($"选区为 {rect.Width}×{rect.Height}（{pixels:N0} 像素），超过当前上限 {maxPixels:N0} 像素。请缩小选区或在设置中提高上限。");
 		}
 	}
 

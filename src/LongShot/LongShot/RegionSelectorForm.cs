@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
@@ -111,6 +112,8 @@ public sealed class RegionSelectorForm : Form
 	private readonly ScrollAccumulator _accumulator;
 
 	private readonly WheelScrollQueue _wheelQueue = new WheelScrollQueue();
+
+	private readonly List<ScreenFrame> _nativeFramePool = new List<ScreenFrame>(3);
 
 	private nint _mouseHook;
 
@@ -337,6 +340,11 @@ public sealed class RegionSelectorForm : Form
 
 	internal long LastWheelInputTicksForTest => _lastWheelInputTicks;
 
+	internal ScreenFrame RentNativeFrameForTest(ScreenFrame? excludeA, ScreenFrame? excludeB)
+	{
+		return RentNativeFrame(excludeA, excludeB);
+	}
+
 	internal Bitmap BuildBitmapForTest()
 	{
 		return _accumulator.BuildBitmap();
@@ -377,6 +385,7 @@ public sealed class RegionSelectorForm : Form
 		CloseHud();
 		_hud = null;
 		_accumulator.Reset();
+		_nativeFramePool.Clear();
 		_previous = null;
 		_first = null;
 		_skipped = 0;
@@ -801,7 +810,7 @@ public sealed class RegionSelectorForm : Form
 				ScreenFrame sample;
 				try
 				{
-					sample = await CaptureFrameAsync();
+					sample = await CaptureNativeFrameAsync(_previous, lastSample);
 				}
 				catch (Exception ex)
 				{
@@ -1420,6 +1429,32 @@ public sealed class RegionSelectorForm : Form
 		return _hudOverlapsSelection && (_hud?.Visible ?? false) && !(_hud?.CaptureExcluded ?? false);
 	}
 
+	private ScreenFrame RentNativeFrame(ScreenFrame? excludeA, ScreenFrame? excludeB)
+	{
+		int width = _selection.Width;
+		int height = _selection.Height;
+		foreach (ScreenFrame frame in _nativeFramePool)
+		{
+			if (frame.Width == width
+				&& frame.Height == height
+				&& frame != excludeA
+				&& frame != excludeB
+				&& frame != _first)
+			{
+				return frame;
+			}
+		}
+		ScreenFrame created = new ScreenFrame
+		{
+			Width = width,
+			Height = height,
+			Pixels = GC.AllocateUninitializedArray<int>(width * height),
+			Gray = GC.AllocateUninitializedArray<byte>(width * height)
+		};
+		_nativeFramePool.Add(created);
+		return created;
+	}
+
 	private async Task<ScreenFrame> CaptureFrameAsync()
 	{
 #if DEBUG
@@ -1435,6 +1470,35 @@ public sealed class RegionSelectorForm : Form
 		Rectangle rect = SelectionOnScreen();
 		long maxPixels = _settings.MaxPixels;
 		return await Task.Run(() => ScreenGrabber.Grab(rect, maxPixels));
+	}
+
+	private async Task<ScreenFrame> CaptureNativeFrameAsync(ScreenFrame? excludeA, ScreenFrame? excludeB)
+	{
+#if DEBUG
+		if (HeadlessForTest && FrameProviderForTest != null)
+		{
+			return FrameProviderForTest();
+		}
+#endif
+		Rectangle rect = SelectionOnScreen();
+		long maxPixels = _settings.MaxPixels;
+		ScreenFrame target = RentNativeFrame(excludeA, excludeB);
+		if (NeedsHudHideForCapture())
+		{
+			_hud.Visible = false;
+			Thread.Sleep(30);
+			try
+			{
+				ScreenGrabber.GrabInto(rect, maxPixels, target);
+			}
+			finally
+			{
+				_hud.Visible = true;
+			}
+			return target;
+		}
+		await Task.Run(() => ScreenGrabber.GrabInto(rect, maxPixels, target));
+		return target;
 	}
 
 	private async Task<(ScreenFrame? Frame, FrameAlignment Alignment)> CaptureWheelStepFrameAsync(int runId)
@@ -2249,6 +2313,7 @@ public sealed class RegionSelectorForm : Form
 		UninstallMouseHook();
 		_timer.Stop();
 		_timer.Dispose();
+		_nativeFramePool.Clear();
 		CloseGuide();
 		CloseHud();
 		if (!_resultRaised)

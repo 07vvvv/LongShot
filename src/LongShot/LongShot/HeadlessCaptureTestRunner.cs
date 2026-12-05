@@ -45,6 +45,7 @@ internal static class HeadlessCaptureTestRunner
                 RunCase("原生滚轮直接放行", NativeWheelPassThrough, ref passed, ref failed);
                 RunCase("原生滚轮持续动画超时", NativeUnstableFailsClosed, ref passed, ref failed);
                 RunCase("原生滚轮连续抓帧失败", NativeCaptureFailureFailsClosed, ref passed, ref failed);
+                RunCase("原生抓帧缓冲区复用", NativeFramePoolReuse, ref passed, ref failed);
 		RunCase("快速滚动反向", ReverseBurst, ref passed, ref failed);
 		RunCase("快速滚动 + 延迟绘制", DeferredPaint, ref passed, ref failed);
 		RunCase("快速滚动后立即完成", FastBurstThenFinish, ref passed, ref failed);
@@ -302,6 +303,26 @@ internal static class HeadlessCaptureTestRunner
                         Pixels = pixels,
                         Gray = gray
                 };
+        }
+
+        private static (bool Pass, string Detail) NativeFramePoolReuse()
+        {
+                using RegionSelectorForm form = CreateHeadlessForm(
+                        () => CreateBlankFrame(Width, Height),
+                        (_, _) => true);
+                ScreenFrame a = form.RentNativeFrameForTest(null, null);
+                ScreenFrame b = form.RentNativeFrameForTest(a, null);
+                ScreenFrame c = form.RentNativeFrameForTest(a, b);
+                ScreenFrame d = form.RentNativeFrameForTest(a, c);
+                bool distinct = a != b && b != c && a != c;
+                bool excludedRespected = d != a && d != c;
+                bool reused = d == b;
+                bool sized = a.Width == Width
+                        && a.Height == Height
+                        && a.Pixels.Length == Width * Height
+                        && a.Gray.Length == Width * Height;
+                bool pass = distinct && excludedRespected && reused && sized;
+                return (pass, $"三帧独立={distinct}，排除生效={excludedRespected}，复用={reused}，尺寸一致={sized}");
         }
 
 	private static (bool Pass, string Detail) ReverseBurst()

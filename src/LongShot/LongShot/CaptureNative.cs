@@ -45,6 +45,10 @@ internal static class CaptureNative
 
 	private const uint GaRoot = 2u;
 
+	private const int DwmwaCloaked = 14;
+
+	private const long WsExNoActivate = 0x08000000L;
+
 	private delegate bool EnumChildProc(nint hwnd, nint lParam);
 
 	private delegate bool EnumWindowsProc(nint hwnd, nint lParam);
@@ -130,6 +134,9 @@ public static extern bool SetCursorPos(int x, int y);
 
 	[DllImport("user32.dll")]
 	private static extern uint GetWindowThreadProcessId(nint hWnd, out uint processId);
+
+	[DllImport("dwmapi.dll")]
+	private static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out int value, int size);
 
 	[DllImport("user32.dll", SetLastError = true)]
 	private static extern bool PostMessage(nint hWnd, uint msg, nint wParam, nint lParam);
@@ -235,6 +242,14 @@ public static extern bool SetCursorPos(int x, int y);
 			}
 			GetWindowThreadProcessId(hwnd, out uint processId);
 			if (processId == self)
+			{
+				return true;
+			}
+			if (DwmGetWindowAttribute(hwnd, DwmwaCloaked, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+			{
+				return true;
+			}
+			if ((GetExStyle(hwnd) & (WsExNoActivate | (long)WsExTransparent)) != 0L)
 			{
 				return true;
 			}

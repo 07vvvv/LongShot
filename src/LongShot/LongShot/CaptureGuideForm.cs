@@ -146,6 +146,7 @@ internal sealed class CaptureGuideForm : Form
 		base.OnShown(e);
 		CaptureNative.ForceTopmost(Handle);
 		CaptureNative.MakeClickThrough(Handle);
+		CaptureNative.TryExcludeFromCapture(Handle);
 		RenderLayered();
 	}
 
