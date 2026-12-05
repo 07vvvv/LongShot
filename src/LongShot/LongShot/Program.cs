@@ -158,6 +158,9 @@ internal static class Program
                 case "--stitchstress":
                         StitchTestRunner.RunStress();
                         break;
+		case "--tearprobe":
+			TearProbeRunner.Run();
+			break;
 		case "--headlesscapturetest":
 			HeadlessCaptureTestRunner.Run();
 			break;
@@ -254,7 +257,7 @@ internal static class Program
                 return mode is "--probe" or "--selftest" or "--uitest" or "--stitchtest" or "--stitchstress" or "--grabtest"
 			or "--overlaytest" or "--livetest" or "--uishot" or "--aligntest" or "--startuptest" or "--makeicon"
                         or "--pathtest" or "--datatest" or "--logprobe" or "--livetestsmooth" or "--livetestignored"
-			or "--headlesscapturetest";
+			or "--headlesscapturetest" or "--tearprobe";
 	}
 #endif
 

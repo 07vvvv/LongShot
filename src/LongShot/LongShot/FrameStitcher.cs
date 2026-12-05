@@ -70,6 +70,292 @@ public static class FrameStitcher
 		return Math.Max(24, h / 8);
 	}
 
+	internal static bool ValidateScrollShift(
+		ScreenFrame prev,
+		ScreenFrame next,
+		int dh,
+		ref int fixedTopRows,
+		ref int fixedBottomRows,
+		ScreenFrame? first,
+		out string reason)
+	{
+		reason = string.Empty;
+		if (dh == 0)
+		{
+			return true;
+		}
+		int width = Math.Min(prev.Width, next.Width);
+		int height = Math.Min(prev.Height, next.Height);
+		if (width <= 0 || height < 24 || prev.Gray.Length < width * height || next.Gray.Length < width * height)
+		{
+			reason = "尺寸无效";
+			return false;
+		}
+		if (fixedTopRows > 0
+			&& first != null
+			&& !EdgeBandMatches(first, next, width, height, fixedTopRows, top: true))
+		{
+			fixedTopRows = 0;
+		}
+		if (fixedBottomRows > 0
+			&& first != null
+			&& !EdgeBandMatches(first, next, width, height, fixedBottomRows, top: false))
+		{
+			fixedBottomRows = 0;
+		}
+		int maximumInsets = height - MinOverlapFor(height);
+		fixedTopRows = Math.Clamp(fixedTopRows, 0, maximumInsets);
+		fixedBottomRows = Math.Clamp(fixedBottomRows, 0, maximumInsets - fixedTopRows);
+		int contentTop = fixedTopRows;
+		int contentBottom = height - fixedBottomRows;
+		int shift = Math.Abs(dh);
+		int overlap = height - shift;
+		if (overlap < MinOverlapFor(height))
+		{
+			reason = "重叠不足";
+			return false;
+		}
+		int prevStart = dh >= 0 ? shift : 0;
+		int nextStart = dh < 0 ? shift : 0;
+		bool[] prevStructured = new bool[height];
+		bool[] nextStructured = new bool[height];
+		for (int row = contentTop; row < contentBottom; row++)
+		{
+			prevStructured[row] = RowHasStructure(prev.Gray, width, row, 4);
+			nextStructured[row] = RowHasStructure(next.Gray, width, row, 4);
+		}
+		int seamRows = Math.Min(32, overlap);
+		int seamStart = dh > 0 ? overlap - seamRows : 0;
+		int evidenced = 0;
+		double seamShiftSum = 0;
+		double seamZeroSum = 0;
+		int seamBadRows = 0;
+		for (int row = seamStart; row < seamStart + seamRows; row++)
+		{
+			int prevRow = prevStart + row;
+			int nextRow = nextStart + row;
+			if (prevRow < contentTop
+				|| prevRow >= contentBottom
+				|| nextRow < contentTop
+				|| nextRow >= contentBottom)
+			{
+				continue;
+			}
+			if (!prevStructured[prevRow] && !nextStructured[nextRow])
+			{
+				continue;
+			}
+			long shiftTotal = 0;
+			long zeroTotal = 0;
+			int samples = 0;
+			int zeroSamples = 0;
+			for (int column = 0; column < width; column += 4)
+			{
+				shiftTotal += Math.Abs(prev.Gray[prevRow * width + column] - next.Gray[nextRow * width + column]);
+				zeroTotal += Math.Abs(prev.Gray[prevRow * width + column] - next.Gray[prevRow * width + column]);
+				samples++;
+				zeroSamples++;
+			}
+			if (samples == 0)
+			{
+				continue;
+			}
+			double rowShift = shiftTotal / (double)samples;
+			seamShiftSum += rowShift;
+			seamZeroSum += zeroTotal / (double)zeroSamples;
+			if (rowShift > 12.0)
+			{
+				seamBadRows++;
+			}
+			evidenced++;
+		}
+		if (evidenced >= 6)
+		{
+			double seamShift = seamShiftSum / evidenced;
+			double seamZero = seamZeroSum / evidenced;
+			double seamBadFraction = seamBadRows / (double)evidenced;
+			if (seamZero <= 0.75 && seamShift >= 2.5)
+			{
+				reason = $"接缝未刷新 shift={seamShift:F1}";
+				return false;
+			}
+			if (seamShift >= 20.0 || (seamShift >= 14.0 && seamBadFraction >= 0.9))
+			{
+				reason = $"接缝错位 shift={seamShift:F1} bad={seamBadFraction:F2}";
+				return false;
+			}
+		}
+		if (AppendBlockRepeatsPrevious(
+			prev,
+			next,
+			width,
+			height,
+			dh,
+			contentTop,
+			contentBottom,
+			prevStructured,
+			nextStructured))
+		{
+			reason = "新增条带重复";
+			return false;
+		}
+		return true;
+	}
+
+	private static bool AppendBlockRepeatsPrevious(
+		ScreenFrame prev,
+		ScreenFrame next,
+		int width,
+		int height,
+		int dh,
+		int contentTop,
+		int contentBottom,
+		bool[] prevStructured,
+		bool[] nextStructured)
+	{
+		int shift = Math.Abs(dh);
+		if (shift < 8 || shift >= contentBottom - contentTop - MinOverlapFor(height))
+		{
+			return false;
+		}
+		int appendStart = dh > 0 ? contentBottom - shift : contentTop;
+		int appendEnd = dh > 0 ? contentBottom : contentTop + shift;
+		int requiredRun = Math.Max(10, Math.Min(20, shift / 3));
+		int maximumEarlier = Math.Min(shift - 4, 128);
+		int bestEarlier = -1;
+		double bestAverage = double.MaxValue;
+		int exactEnd = Math.Min(16, maximumEarlier);
+		for (int earlier = 0; earlier <= exactEnd; earlier++)
+		{
+			var scanned = ScanEarlier(earlier);
+			if (scanned.Run >= requiredRun)
+			{
+				return true;
+			}
+			if (scanned.Structured >= 8 && scanned.Average < bestAverage)
+			{
+				bestAverage = scanned.Average;
+				bestEarlier = earlier;
+			}
+		}
+		int coarseStart = (exactEnd / 4 + 1) * 4;
+		for (int earlier = coarseStart; earlier <= maximumEarlier; earlier += 4)
+		{
+			var scanned = ScanEarlier(earlier);
+			if (scanned.Run >= requiredRun)
+			{
+				return true;
+			}
+			if (scanned.Structured >= 8 && scanned.Average < bestAverage)
+			{
+				bestAverage = scanned.Average;
+				bestEarlier = earlier;
+			}
+		}
+		if (bestEarlier >= 0 && bestAverage <= 8.0)
+		{
+			int refineStart = Math.Max(0, bestEarlier - 3);
+			int refineEnd = Math.Min(maximumEarlier, bestEarlier + 3);
+			for (int earlier = refineStart; earlier <= refineEnd; earlier++)
+			{
+				if (earlier % 4 == 0)
+				{
+					continue;
+				}
+				if (ScanEarlier(earlier).Run >= requiredRun)
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+
+		(int Run, int Structured, double Average) ScanEarlier(int earlier)
+		{
+			int run = 0;
+			int structured = 0;
+			double errorSum = 0;
+			for (int row = appendStart; row < appendEnd; row++)
+			{
+				int previousRow = row + earlier;
+				if (previousRow >= contentBottom)
+				{
+					break;
+				}
+				if (!nextStructured[row] && !prevStructured[previousRow])
+				{
+					continue;
+				}
+				long total = 0;
+				int samples = 0;
+				for (int column = 0; column < width; column += 16)
+				{
+					total += Math.Abs(next.Gray[row * width + column] - prev.Gray[previousRow * width + column]);
+					samples++;
+				}
+				double difference = samples > 0 ? total / (double)samples : double.MaxValue;
+				if (difference > 5.0 && previousRow + 1 < contentBottom)
+				{
+					long blendTotal = 0;
+					int blendSamples = 0;
+					for (int column = 0; column < width; column += 16)
+					{
+						int blend = (prev.Gray[previousRow * width + column] + prev.Gray[(previousRow + 1) * width + column]) / 2;
+						blendTotal += Math.Abs(next.Gray[row * width + column] - blend);
+						blendSamples++;
+					}
+					if (blendSamples > 0)
+					{
+						difference = Math.Min(difference, blendTotal / (double)blendSamples);
+					}
+				}
+				structured++;
+				errorSum += difference;
+				if (difference <= 5.0)
+				{
+					run++;
+					if (run >= requiredRun)
+					{
+						return (run, structured, errorSum / structured);
+					}
+					continue;
+				}
+				run = 0;
+			}
+			return (run, structured, structured > 0 ? errorSum / structured : double.MaxValue);
+		}
+	}
+
+	private static bool EdgeBandMatches(
+		ScreenFrame first,
+		ScreenFrame current,
+		int width,
+		int height,
+		int rows,
+		bool top)
+	{
+		if (rows <= 0)
+		{
+			return true;
+		}
+		if (first.Gray.Length < width * height || current.Gray.Length < width * height)
+		{
+			return false;
+		}
+		int start = top ? 0 : height - rows;
+		long total = 0;
+		int samples = 0;
+		for (int row = start; row < start + rows; row++)
+		{
+			for (int column = 0; column < width; column += 4)
+			{
+				total += Math.Abs(first.Gray[row * width + column] - current.Gray[row * width + column]);
+				samples++;
+			}
+		}
+		return samples > 0 && total / (double)samples <= 3.0;
+	}
+
 	public static bool IsNearlyStatic(ScreenFrame prev, ScreenFrame next, out double score)
 	{
 		score = double.MaxValue;

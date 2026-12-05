@@ -9,6 +9,7 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
 $modes = @(
     "--stitchtest",
     "--stitchstress",
+    "--tearprobe",
     "--datatest",
     "--pathtest",
     "--headlesscapturetest",

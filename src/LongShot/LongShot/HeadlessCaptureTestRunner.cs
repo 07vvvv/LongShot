@@ -45,6 +45,8 @@ internal static class HeadlessCaptureTestRunner
                 RunCase("原生滚轮直接放行", NativeWheelPassThrough, ref passed, ref failed);
                 RunCase("原生滚轮持续动画超时", NativeUnstableFailsClosed, ref passed, ref failed);
                 RunCase("原生滚轮持续动画静稳后完成", NativeAnimatedBandFinishes, ref passed, ref failed);
+                RunCase("原生滚轮撕裂帧跳过", NativeTornFrameRecovers, ref passed, ref failed);
+                RunCase("原生滚轮首帧后撕裂跳过", NativeTornFirstStepRecovers, ref passed, ref failed);
                 RunCase("原生滚轮连续抓帧失败", NativeCaptureFailureFailsClosed, ref passed, ref failed);
                 RunCase("原生抓帧缓冲区复用", NativeFramePoolReuse, ref passed, ref failed);
 		RunCase("快速滚动反向", ReverseBurst, ref passed, ref failed);
@@ -326,6 +328,108 @@ internal static class HeadlessCaptureTestRunner
                         && form.HasContentForTest
                         && watch.ElapsedMilliseconds < 5000;
                 return (pass, $"{watch.ElapsedMilliseconds} ms 内完成，抓取中={form.IsCapturing}，不完整={form.IncompleteForTest}");
+        }
+
+        private static (bool Pass, string Detail) NativeTornFrameRecovers()
+        {
+                SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 4302);
+                int offset = 0;
+                int reads = 0;
+                using RegionSelectorForm form = CreateHeadlessForm(
+                        () =>
+                        {
+                                int previousOffset = offset;
+                                if (reads < 8)
+                                {
+                                        offset += 24;
+                                }
+                                reads++;
+                                return reads == 5
+                                        ? TornFrame(page, offset, previousOffset, Height - 120)
+                                        : page.Slice(offset, Height);
+                        },
+                        (_, _) => true);
+                SynchronizationContext? previous = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(null);
+                try
+                {
+                        form.PumpNativeWheelCaptureForTestAsync().GetAwaiter().GetResult();
+                }
+                finally
+                {
+                        SynchronizationContext.SetSynchronizationContext(previous);
+                        form.EndHeadlessCaptureForTest();
+                }
+                int expectedRows = Height + offset - 24;
+                bool contentOk = ContentMatches(form, page, expectedRows, pageTop: 24);
+                bool pass = offset == 192
+                        && form.RowsForTest == expectedRows
+                        && form.CursorForTest == offset - 24
+                        && !form.IncompleteForTest
+                        && !form.GapDetectedForTest
+                        && contentOk;
+                return (pass, $"撕裂帧已跳过，{form.SegmentsForTest} 段，{form.RowsForTest} 行，内容一致={contentOk}");
+        }
+
+        private static (bool Pass, string Detail) NativeTornFirstStepRecovers()
+        {
+                SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 4303);
+                int offset = 0;
+                int reads = 0;
+                using RegionSelectorForm form = CreateHeadlessForm(
+                        () =>
+                        {
+                                int previousOffset = offset;
+                                if (reads < 8)
+                                {
+                                        offset += 24;
+                                }
+                                reads++;
+                                return reads == 3
+                                        ? TornFrame(page, offset, previousOffset, Height - 200)
+                                        : page.Slice(offset, Height);
+                        },
+                        (_, _) => true);
+                SynchronizationContext? previous = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(null);
+                try
+                {
+                        form.PumpNativeWheelCaptureForTestAsync().GetAwaiter().GetResult();
+                }
+                finally
+                {
+                        SynchronizationContext.SetSynchronizationContext(previous);
+                        form.EndHeadlessCaptureForTest();
+                }
+                int expectedRows = Height + offset - 24;
+                bool contentOk = ContentMatches(form, page, expectedRows, pageTop: 24);
+                bool pass = offset == 192
+                        && form.RowsForTest == expectedRows
+                        && form.CursorForTest == offset - 24
+                        && !form.IncompleteForTest
+                        && !form.GapDetectedForTest
+                        && contentOk;
+                return (pass, $"首帧后撕裂已跳过，{form.SegmentsForTest} 段，{form.RowsForTest} 行，内容一致={contentOk}");
+        }
+
+        private static ScreenFrame TornFrame(SyntheticPage page, int currentOffset, int staleOffset, int split)
+        {
+                split = Math.Clamp(split, 1, Height - 1);
+                ScreenFrame top = page.Slice(currentOffset, split);
+                ScreenFrame bottom = page.Slice(staleOffset + split, Height - split);
+                byte[] gray = new byte[Width * Height];
+                int[] pixels = new int[Width * Height];
+                Array.Copy(top.Gray, 0, gray, 0, top.Gray.Length);
+                Array.Copy(top.Pixels, 0, pixels, 0, top.Pixels.Length);
+                Array.Copy(bottom.Gray, 0, gray, top.Gray.Length, bottom.Gray.Length);
+                Array.Copy(bottom.Pixels, 0, pixels, top.Pixels.Length, bottom.Pixels.Length);
+                return new ScreenFrame
+                {
+                        Width = Width,
+                        Height = Height,
+                        Gray = gray,
+                        Pixels = pixels
+                };
         }
 
         private static ScreenFrame CreateNoiseFrame(int width, int height, int seed)

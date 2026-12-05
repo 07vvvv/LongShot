@@ -23,6 +23,12 @@ public sealed class RegionSelectorForm : Form
 
 	private readonly record struct FrameAlignment(bool Aligned, int Dh, int FixedTopRows, int FixedBottomRows);
 
+#if DEBUG
+	private static bool TraceAlignmentRejects => Environment.GetEnvironmentVariable("LONGSHOT_TRACE") == "1";
+#else
+	private static bool TraceAlignmentRejects => false;
+#endif
+
 	private const int ActiveCaptureIntervalMs = 90;
 
 	private const int IdleCaptureIntervalMs = 280;
@@ -1907,13 +1913,43 @@ public sealed class RegionSelectorForm : Form
 		}
 		if (FrameStitcher.TryEstimateOffset(_previous, screenFrame, out int dh, out double _, out int fixedTop, out int fixedBottom, _lastDh))
 		{
-			return new FrameAlignment(Aligned: true, dh, fixedTop, fixedBottom);
+			return ValidateAlignment(_previous, screenFrame, dh, fixedTop, fixedBottom);
 		}
 		if (TryRealignToFirst(screenFrame, out dh, out fixedTop, out fixedBottom))
 		{
-			return new FrameAlignment(Aligned: true, dh, fixedTop, fixedBottom);
+			return ValidateAlignment(_previous, screenFrame, dh, fixedTop, fixedBottom);
 		}
 		return default;
+	}
+
+	private FrameAlignment ValidateAlignment(
+		ScreenFrame previous,
+		ScreenFrame current,
+		int dh,
+		int fixedTop,
+		int fixedBottom)
+	{
+		if (_nativeWheelCaptureRunning || _wheelPumpRunning)
+		{
+			fixedTop = 0;
+			fixedBottom = 0;
+		}
+		if (!FrameStitcher.ValidateScrollShift(
+			previous,
+			current,
+			dh,
+			ref fixedTop,
+			ref fixedBottom,
+			_first,
+			out string reason))
+		{
+			if (TraceAlignmentRejects)
+			{
+				StartLog.Write($"丢弃撕裂/错位帧 dh={dh}：{reason}");
+			}
+			return default;
+		}
+		return new FrameAlignment(Aligned: true, dh, fixedTop, fixedBottom);
 	}
 
 	private async Task<FrameAlignment> EstimateAlignmentAsync(ScreenFrame screenFrame)
@@ -1944,17 +1980,17 @@ public sealed class RegionSelectorForm : Form
 			{
 				if (dh != 0)
 				{
-					return new FrameAlignment(Aligned: true, dh, fixedTop, fixedBottom);
+					return ValidateAlignment(previous, screenFrame, dh, fixedTop, fixedBottom);
 				}
 			}
 			if (FrameStitcher.TryEstimateOffset(previous, screenFrame, out dh, out double _, out fixedTop, out fixedBottom, hint))
 			{
-				return new FrameAlignment(Aligned: true, dh, fixedTop, fixedBottom);
+				return ValidateAlignment(previous, screenFrame, dh, fixedTop, fixedBottom);
 			}
 			if (first != null
 				&& FrameStitcher.TryEstimateRelativeOffset(first, screenFrame, cursor, out dh, out double _, out fixedTop, out fixedBottom))
 			{
-				return new FrameAlignment(Aligned: true, dh, fixedTop, fixedBottom);
+				return ValidateAlignment(previous, screenFrame, dh, fixedTop, fixedBottom);
 			}
 			return default;
 		});
@@ -1975,6 +2011,11 @@ public sealed class RegionSelectorForm : Form
 		if (_previous == null)
 		{
 			return AddFirstFrame(screenFrame);
+		}
+		if (_nativeWheelCaptureRunning || _wheelPumpRunning)
+		{
+			fixedTop = 0;
+			fixedBottom = 0;
 		}
 		_missStreak = 0;
 		bool pushed = _accumulator.Push(screenFrame, dh, fixedTop, fixedBottom);
