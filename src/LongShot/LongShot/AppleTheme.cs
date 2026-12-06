@@ -88,6 +88,12 @@ internal class PillButton : Button
 
 	internal bool SystemFocusCueEnabledForTest => ShowFocusCues;
 
+	internal void ClearKeyboardFocusCue()
+	{
+		_keyboardFocus = false;
+		Invalidate();
+	}
+
 	[DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
 	public Color FillColor { get; set; } = Color.Transparent;
 
@@ -398,6 +404,12 @@ internal sealed class SegmentedControl : Control
 	private bool _keyboardFocus;
 
 	protected override bool ShowFocusCues => false;
+
+	internal void ClearKeyboardFocusCue()
+	{
+		_keyboardFocus = false;
+		Invalidate();
+	}
 
 	public event EventHandler? SelectedIndexChanged;
 
