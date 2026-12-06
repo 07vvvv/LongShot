@@ -222,6 +222,8 @@ public sealed class SettingsForm : HotkeyHostForm
 		_btnApply.Click += OnApplyClick;
 		_btnClear.Click += OnClearClick;
 		_confirmTimer.Tick += OnConfirmTimeout;
+		// 初始焦点放在顶部分段控件上，避免底部原生按钮获得焦点后出现矩形焦点框。
+		ActiveControl = _segments;
 		Resize += (object? _, EventArgs _) =>
 		{
 			if (WindowState == FormWindowState.Minimized && _settings.CloseToTray && !SuppressTrayForTest)
@@ -1197,7 +1199,7 @@ public sealed class SettingsForm : HotkeyHostForm
 			}
 			_minimumSizeApplied = true;
 		}
-		ActiveControl = null;
+		ActiveControl = _segments;
 		StartLog.Write("设置界面显示，进程启动以来 " + StartLog.SinceProcessStart());
 #if DEBUG
 		StartLog.Write($"STARTUP 已显示 {StartLog.SinceProcessStart()}");
@@ -1214,7 +1216,7 @@ public sealed class SettingsForm : HotkeyHostForm
 					{
 						return;
 					}
-					ActiveControl = null;
+					ActiveControl = _segments;
 					if (_pages[_selectedPage] == null)
 					{
 						SelectPage(_selectedPage);

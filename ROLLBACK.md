@@ -2,25 +2,33 @@
 
 ## 当前桌面版本
 
-桌面文件已替换为 LongShot 1.4.10：
+桌面文件已替换为 LongShot 1.4.11：
 
 ```text
 C:\Users\v'amos\Desktop\LongShot.exe
-SHA-256 486C577C11C98BF4C7B9F3E2D5540A12561A9C5FA7E93EE997A88951697CBEA1
+SHA-256 C3A035947F5261E1B686718C6BD8C104C26A7520F7DDC01B7FEA6B0ADED699C1
 大小 196,634,204 字节（187.53 MiB）
 ```
 
 GitHub Release：
 
 ```text
-https://github.com/07vvvv/LongShot/releases/tag/v1.4.10
-LongShot-v1.4.10-win-x64.zip
-SHA-256 746CCD13E3C77278403176439A89A76D4C761C03814A53D0D1C6AF29591E2A99
+https://github.com/07vvvv/LongShot/releases/tag/v1.4.11
+LongShot-v1.4.11-win-x64.zip
+SHA-256 58117844347DA94655142E91D8F1375EEA1F128B561B930A67E4C5BDE03B6C54
 ```
 
 ## 上一版保留位置
 
-本次替换前的 LongShot 1.4.9 桌面版逐字节副本保留在仓库内：
+本次替换前的 LongShot 1.4.10 桌面版逐字节副本保留在仓库内：
+
+```text
+dist\rollback\LongShot-1.4.10.exe
+SHA-256 486C577C11C98BF4C7B9F3E2D5540A12561A9C5FA7E93EE997A88951697CBEA1
+大小 196,634,204 字节（187.53 MiB）
+```
+
+LongShot 1.4.9 桌面版逐字节副本继续保留：
 
 ```text
 dist\rollback\LongShot-1.4.9.exe
@@ -240,7 +248,7 @@ LongShot.exe
 
 ## 完整恢复原版
 
-1. 在托盘菜单彻底退出 LongShot 1.4.10。
+1. 在托盘菜单彻底退出 LongShot 1.4.11。
 2. 如需保留新设置，先备份 `%APPDATA%\LongShot`。
 3. 用 `dist\rollback\LongShot-1.0.2-original.exe` 覆盖新程序，或直接运行桌面原版。
 4. 如原版不读取新配置，可删除 `%APPDATA%\LongShot\settings.json`；原版热键迁移来源不受影响。
