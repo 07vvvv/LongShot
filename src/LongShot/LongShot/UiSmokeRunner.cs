@@ -32,6 +32,8 @@ internal static class UiSmokeRunner
 			bool compact = form.PageCountForTest == 2 && form.SegmentsForTest.ItemCount == 2;
 			TextBox? folderBox = FindControlByAccessibleName(form, "截图保存目录") as TextBox;
 			bool folderHintVisible = folderBox?.PlaceholderText.Contains("LongShot", StringComparison.Ordinal) == true;
+			bool focusCuesSuppressed = true;
+			VerifyFocusCues(form, ref focusCuesSuppressed);
 			form.SelectPageForTest(1);
 			bool advancedSelected = form.SelectedPageNameForTest == "高级";
 			form.SelectPageForTest(0);
@@ -55,7 +57,16 @@ internal static class UiSmokeRunner
 			Console.WriteLine(folderHintVisible
 				? "  PASS：保存位置为空时会显示默认图片目录提示。"
 				: "  FAIL：保存位置缺少默认目录提示。");
-			ok = compact && folderHintVisible && advancedSelected && returnedToCommon && offscreenDetected && onscreenAccepted;
+			Console.WriteLine(focusCuesSuppressed
+				? "  PASS：自绘按钮已关闭系统焦点矩形，启动时不会出现额外边框。"
+				: "  FAIL：仍有自绘按钮会绘制系统焦点矩形。");
+			ok = compact
+				&& folderHintVisible
+				&& advancedSelected
+				&& returnedToCommon
+				&& offscreenDetected
+				&& onscreenAccepted
+				&& focusCuesSuppressed;
 		}
 		catch (Exception ex)
 		{
@@ -155,5 +166,17 @@ internal static class UiSmokeRunner
 			}
 		}
 		return null;
+	}
+
+	private static void VerifyFocusCues(Control parent, ref bool allSuppressed)
+	{
+		if (parent is PillButton button && button.SystemFocusCueEnabledForTest)
+		{
+			allSuppressed = false;
+		}
+		foreach (Control child in parent.Controls)
+		{
+			VerifyFocusCues(child, ref allSuppressed);
+		}
 	}
 }

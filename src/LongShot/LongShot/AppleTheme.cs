@@ -84,6 +84,10 @@ internal class PillButton : Button
 
 	private bool _keyboardFocus;
 
+	protected override bool ShowFocusCues => false;
+
+	internal bool SystemFocusCueEnabledForTest => ShowFocusCues;
+
 	[DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
 	public Color FillColor { get; set; } = Color.Transparent;
 
@@ -234,6 +238,8 @@ internal sealed class SwitchCheckBox : CheckBox
 	private bool _hover;
 
 	private bool _keyboardFocus;
+
+	protected override bool ShowFocusCues => false;
 
 	public SwitchCheckBox()
 	{
@@ -390,6 +396,8 @@ internal sealed class SegmentedControl : Control
 	private int _hoverIndex = -1;
 
 	private bool _keyboardFocus;
+
+	protected override bool ShowFocusCues => false;
 
 	public event EventHandler? SelectedIndexChanged;
 
