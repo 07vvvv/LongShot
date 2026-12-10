@@ -87,6 +87,8 @@ public sealed class RegionSelectorForm : Form
 
 	private const int NativeWheelFinishTimeoutMilliseconds = 2500;
 
+	private const double WheelFastTrustScore = 0.75;
+
 	private const string AlignmentWarning = "正在确认滚动位置…";
 
 	private const string IncompleteOnMiss = "连续无法配准滚动位置，部分内容可能未抓取，请取消后重试。";
@@ -1967,7 +1969,7 @@ public sealed class RegionSelectorForm : Form
 					previous,
 					screenFrame,
 					out dh,
-					out double _,
+					out double fastScore,
 					out fixedTop,
 					out fixedBottom,
 					hint,
@@ -1975,7 +1977,46 @@ public sealed class RegionSelectorForm : Form
 			{
 				if (dh != 0)
 				{
-					return ValidateAlignment(previous, screenFrame, dh, fixedTop, fixedBottom);
+					FrameAlignment hintedAlignment = ValidateAlignment(
+						previous,
+						screenFrame,
+						hint,
+						fixedTop,
+						fixedBottom);
+					if (hintedAlignment.Aligned)
+					{
+						return hintedAlignment;
+					}
+					FrameAlignment fastAlignment = ValidateAlignment(previous, screenFrame, dh, fixedTop, fixedBottom);
+					if (fastAlignment.Aligned && fastScore <= WheelFastTrustScore)
+					{
+						return fastAlignment;
+					}
+					if (FrameStitcher.TryEstimateOffset(
+						previous,
+						screenFrame,
+						out int confirmedDh,
+						out double confirmedScore,
+						out int confirmedTop,
+						out int confirmedBottom,
+						hint))
+					{
+						FrameAlignment confirmedAlignment = ValidateAlignment(
+							previous,
+							screenFrame,
+							confirmedDh,
+							confirmedTop,
+							confirmedBottom);
+						if (confirmedAlignment.Aligned
+							&& (!fastAlignment.Aligned || confirmedScore <= fastScore + 0.5))
+						{
+							return confirmedAlignment;
+						}
+					}
+					if (fastAlignment.Aligned)
+					{
+						return fastAlignment;
+					}
 				}
 			}
 			if (FrameStitcher.TryEstimateOffset(previous, screenFrame, out dh, out double _, out fixedTop, out fixedBottom, hint))

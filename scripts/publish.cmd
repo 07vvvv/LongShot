@@ -1,7 +1,7 @@
 @echo off
 setlocal
 set ROOT=%~dp0..
-set VERSION=1.4.13
+set VERSION=1.4.14
 set DIST=%ROOT%\dist\LongShot-%VERSION%
 set OUT=%DIST%\win-x64
 

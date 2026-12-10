@@ -228,7 +228,7 @@ public static class FrameStitcher
 		for (int earlier = 0; earlier <= exactEnd; earlier++)
 		{
 			var scanned = ScanEarlier(earlier);
-			if (scanned.Run >= requiredRun)
+			if (IsDuplicate(earlier, scanned))
 			{
 				return true;
 			}
@@ -242,7 +242,7 @@ public static class FrameStitcher
 		for (int earlier = coarseStart; earlier <= maximumEarlier; earlier += 4)
 		{
 			var scanned = ScanEarlier(earlier);
-			if (scanned.Run >= requiredRun)
+			if (IsDuplicate(earlier, scanned))
 			{
 				return true;
 			}
@@ -262,13 +262,23 @@ public static class FrameStitcher
 				{
 					continue;
 				}
-				if (ScanEarlier(earlier).Run >= requiredRun)
+				var scanned = ScanEarlier(earlier);
+				if (IsDuplicate(earlier, scanned))
 				{
 					return true;
 				}
 			}
 		}
 		return false;
+
+		bool IsDuplicate(int earlier, (int Run, int Structured, double Average) scanned)
+		{
+			int minimumRun = earlier > 40
+				? Math.Max(requiredRun, shift / 2)
+				: requiredRun;
+			return scanned.Run >= minimumRun
+				&& scanned.Structured >= requiredRun + 4;
+		}
 
 		(int Run, int Structured, double Average) ScanEarlier(int earlier)
 		{
@@ -316,6 +326,10 @@ public static class FrameStitcher
 					run++;
 					if (run >= requiredRun)
 					{
+						if (TraceEnabled)
+						{
+							Console.WriteLine($"TRACE repeat earlier={earlier} run={run} structured={structured} avg={errorSum / structured:F2}");
+						}
 						return (run, structured, errorSum / structured);
 					}
 					continue;
