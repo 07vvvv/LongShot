@@ -1,7 +1,7 @@
 param(
     [string]$Version = "",
-    [string]$PreviousVersion = "1.4.11",
-    [string]$PreviousExeSha256 = "C3A035947F5261E1B686718C6BD8C104C26A7520F7DDC01B7FEA6B0ADED699C1"
+    [string]$PreviousVersion = "1.4.12",
+    [string]$PreviousExeSha256 = "98C006DB55EBE168A715DCBAB530FD5448648002A371DAE3083CD8FAC740C8FE"
 )
 
 $ErrorActionPreference = "Stop"

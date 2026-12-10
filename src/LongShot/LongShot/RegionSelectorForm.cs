@@ -1929,11 +1929,6 @@ public sealed class RegionSelectorForm : Form
 		int fixedTop,
 		int fixedBottom)
 	{
-		if (_nativeWheelCaptureRunning || _wheelPumpRunning)
-		{
-			fixedTop = 0;
-			fixedBottom = 0;
-		}
 		if (!FrameStitcher.ValidateScrollShift(
 			previous,
 			current,
@@ -2011,11 +2006,6 @@ public sealed class RegionSelectorForm : Form
 		if (_previous == null)
 		{
 			return AddFirstFrame(screenFrame);
-		}
-		if (_nativeWheelCaptureRunning || _wheelPumpRunning)
-		{
-			fixedTop = 0;
-			fixedBottom = 0;
 		}
 		_missStreak = 0;
 		bool pushed = _accumulator.Push(screenFrame, dh, fixedTop, fixedBottom);

@@ -42,6 +42,7 @@ internal static class HeadlessCaptureTestRunner
 		RunCase("快速滚动", FastBurst, ref passed, ref failed);
 		RunCase("长距离快速滚动", FastBurstLong, ref passed, ref failed);
                 RunCase("原生滚轮跟随", NativeWheelFollow, ref passed, ref failed);
+                RunCase("原生滚轮固定栏", NativeWheelFixedBars, ref passed, ref failed);
                 RunCase("原生滚轮直接放行", NativeWheelPassThrough, ref passed, ref failed);
                 RunCase("原生滚轮持续动画超时", NativeUnstableFailsClosed, ref passed, ref failed);
                 RunCase("原生滚轮持续动画静稳后完成", NativeAnimatedBandFinishes, ref passed, ref failed);
@@ -209,6 +210,47 @@ internal static class HeadlessCaptureTestRunner
                         && !form.GapDetectedForTest
                         && contentOk;
                 return (pass, $"原生跟随 {offset} 行，{form.SegmentsForTest} 段，{form.RowsForTest} 行，内容一致={contentOk}");
+        }
+
+        private static (bool Pass, string Detail) NativeWheelFixedBars()
+        {
+                const int fixedTop = 24;
+                const int fixedBottom = 28;
+                SyntheticPage page = new SyntheticPage(Width, PageHeight, seed: 4302);
+                int offset = 0;
+                int reads = 0;
+                using RegionSelectorForm form = CreateHeadlessForm(
+                        () =>
+                        {
+                                if (reads < 8)
+                                {
+                                        offset += 24;
+                                }
+                                reads++;
+                                return CreateFixedBandFrame(page, offset, fixedTop, fixedBottom);
+                        },
+                        (_, _) => true,
+                        trimFixedBars: true);
+                SynchronizationContext? previous = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(null);
+                try
+                {
+                        form.PumpNativeWheelCaptureForTestAsync().GetAwaiter().GetResult();
+                }
+                finally
+                {
+                        SynchronizationContext.SetSynchronizationContext(previous);
+                        form.EndHeadlessCaptureForTest();
+                }
+                int expectedRows = Height - fixedTop - fixedBottom + offset - 24;
+                bool contentOk = ContentMatches(form, page, expectedRows, pageTop: 24 + fixedTop);
+                bool pass = offset == 192
+                        && form.RowsForTest == expectedRows
+                        && form.CursorForTest == offset - 24
+                        && !form.IncompleteForTest
+                        && !form.GapDetectedForTest
+                        && contentOk;
+                return (pass, $"固定栏 {fixedTop}/{fixedBottom}，原生跟随 {offset} 行，{form.SegmentsForTest} 段，{form.RowsForTest} 行，内容一致={contentOk}");
         }
 
         private static (bool Pass, string Detail) NativeWheelPassThrough()
@@ -724,13 +766,14 @@ internal static class HeadlessCaptureTestRunner
 		Func<Point, int, bool> wheelPost,
 		int width = Width,
 		int height = Height,
-		int maxPixels = 30000000)
+		int maxPixels = 30000000,
+		bool trimFixedBars = false)
 	{
 		AppSettings settings = new AppSettings
 		{
 			AutoCopy = false,
 			AutoOpen = false,
-			TrimFixedBars = false,
+			TrimFixedBars = trimFixedBars,
 			AdaptiveCapture = true,
 			MaxPixels = maxPixels
 		};
@@ -784,6 +827,45 @@ internal static class HeadlessCaptureTestRunner
 			}
 		}
 		return true;
+	}
+
+	private static ScreenFrame CreateFixedBandFrame(
+		SyntheticPage page,
+		int offset,
+		int fixedTop,
+		int fixedBottom)
+	{
+		int[] pixels = new int[Width * Height];
+		byte[] gray = new byte[Width * Height];
+		for (int y = 0; y < Height; y++)
+		{
+			int sourceY;
+			if (y < fixedTop)
+			{
+				sourceY = y;
+			}
+			else if (y >= Height - fixedBottom)
+			{
+				sourceY = PageHeight - (Height - y);
+			}
+			else
+			{
+				sourceY = offset + y;
+			}
+			for (int x = 0; x < Width; x++)
+			{
+				int index = y * Width + x;
+				pixels[index] = page.Pixel(sourceY, x);
+				gray[index] = page.Gray(sourceY, x);
+			}
+		}
+		return new ScreenFrame
+		{
+			Width = Width,
+			Height = Height,
+			Pixels = pixels,
+			Gray = gray
+		};
 	}
 
 	private sealed class ImmediateScrollTarget
@@ -885,6 +967,11 @@ internal static class HeadlessCaptureTestRunner
 		public int Pixel(int y, int x)
 		{
 			return _pixels[y * _width + x];
+		}
+
+		public byte Gray(int y, int x)
+		{
+			return _gray[y * _width + x];
 		}
 
 		public ScreenFrame Slice(int top, int height)
