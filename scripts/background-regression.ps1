@@ -15,7 +15,8 @@ $modes = @(
     "--headlesscapturetest",
     "--uitest",
     "--startuptest",
-    "--uishot"
+    "--uishot",
+    "--uiborder"
 )
 $timeoutSeconds = 180
 

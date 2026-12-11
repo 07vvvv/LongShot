@@ -84,6 +84,10 @@ internal class PillButton : Button
 
 	private bool _keyboardFocus;
 
+	private bool _firstShowRepaintDone;
+
+	private Timer? _firstShowTimer;
+
 	protected override bool ShowFocusCues => false;
 
 	internal bool SystemFocusCueEnabledForTest => ShowFocusCues;
@@ -117,7 +121,7 @@ internal class PillButton : Button
 
 	public PillButton()
 	{
-		SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor | ControlStyles.ResizeRedraw, true);
+		SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor | ControlStyles.ResizeRedraw | ControlStyles.Opaque, true);
 		FlatStyle = FlatStyle.Flat;
 		FlatAppearance.BorderSize = 0;
 		BackColor = Color.Transparent;
@@ -125,6 +129,63 @@ internal class PillButton : Button
 		Font = AppleTheme.BodyFont;
 		Cursor = Cursors.Hand;
 		TabStop = true;
+	}
+
+	protected override void OnPaintBackground(PaintEventArgs e)
+	{
+		using SolidBrush surface = new SolidBrush(ResolveSurfaceColor());
+		e.Graphics.FillRectangle(surface, ClientRectangle);
+	}
+
+	protected override void WndProc(ref Message m)
+	{
+		if (m.Msg == 0x0014)
+		{
+			m.Result = new IntPtr(1);
+			return;
+		}
+		base.WndProc(ref m);
+	}
+
+	protected override void OnHandleCreated(EventArgs e)
+	{
+		base.OnHandleCreated(e);
+		ScheduleFirstShowRepaint();
+	}
+
+	protected override void OnVisibleChanged(EventArgs e)
+	{
+		base.OnVisibleChanged(e);
+		if (Visible)
+		{
+			ScheduleFirstShowRepaint();
+		}
+	}
+
+	private void ScheduleFirstShowRepaint()
+	{
+		if (_firstShowRepaintDone || _firstShowTimer != null || !IsHandleCreated || !Visible)
+		{
+			return;
+		}
+		_firstShowTimer = new Timer
+		{
+			Interval = 140
+		};
+		_firstShowTimer.Tick += (object? _, EventArgs _) =>
+		{
+			_firstShowTimer?.Stop();
+			_firstShowTimer?.Dispose();
+			_firstShowTimer = null;
+			if (IsDisposed || Disposing)
+			{
+				return;
+			}
+			_firstShowRepaintDone = true;
+			Invalidate();
+			Update();
+		};
+		_firstShowTimer.Start();
 	}
 
 	protected override void OnPaint(PaintEventArgs e)
@@ -174,8 +235,18 @@ internal class PillButton : Button
 	protected override void OnMouseEnter(EventArgs e)
 	{
 		_hover = true;
+		_keyboardFocus = false;
 		Invalidate();
 		base.OnMouseEnter(e);
+	}
+
+	protected override void OnMouseMove(MouseEventArgs e)
+	{
+		if (_keyboardFocus)
+		{
+			_keyboardFocus = false;
+		}
+		base.OnMouseMove(e);
 	}
 
 	protected override void OnMouseLeave(EventArgs e)
@@ -237,6 +308,17 @@ internal class PillButton : Button
 		}
 		base.OnPreviewKeyDown(e);
 	}
+
+	protected override void Dispose(bool disposing)
+	{
+		if (disposing)
+		{
+			_firstShowTimer?.Stop();
+			_firstShowTimer?.Dispose();
+			_firstShowTimer = null;
+		}
+		base.Dispose(disposing);
+	}
 }
 
 internal sealed class SwitchCheckBox : CheckBox
@@ -244,6 +326,10 @@ internal sealed class SwitchCheckBox : CheckBox
 	private bool _hover;
 
 	private bool _keyboardFocus;
+
+	private bool _firstShowRepaintDone;
+
+	private Timer? _firstShowTimer;
 
 	protected override bool ShowFocusCues => false;
 
@@ -256,6 +342,47 @@ internal sealed class SwitchCheckBox : CheckBox
 		BackColor = Color.Transparent;
 		Cursor = Cursors.Hand;
 		TabStop = true;
+	}
+
+	protected override void OnHandleCreated(EventArgs e)
+	{
+		base.OnHandleCreated(e);
+		ScheduleFirstShowRepaint();
+	}
+
+	protected override void OnVisibleChanged(EventArgs e)
+	{
+		base.OnVisibleChanged(e);
+		if (Visible)
+		{
+			ScheduleFirstShowRepaint();
+		}
+	}
+
+	private void ScheduleFirstShowRepaint()
+	{
+		if (_firstShowRepaintDone || _firstShowTimer != null || !IsHandleCreated || !Visible)
+		{
+			return;
+		}
+		_firstShowTimer = new Timer
+		{
+			Interval = 140
+		};
+		_firstShowTimer.Tick += (object? _, EventArgs _) =>
+		{
+			_firstShowTimer?.Stop();
+			_firstShowTimer?.Dispose();
+			_firstShowTimer = null;
+			if (IsDisposed || Disposing)
+			{
+				return;
+			}
+			_firstShowRepaintDone = true;
+			Invalidate();
+			Update();
+		};
+		_firstShowTimer.Start();
 	}
 
 	protected override void OnPaint(PaintEventArgs pevent)
@@ -317,8 +444,18 @@ internal sealed class SwitchCheckBox : CheckBox
 	protected override void OnMouseEnter(EventArgs eventargs)
 	{
 		_hover = true;
+		_keyboardFocus = false;
 		Invalidate();
 		base.OnMouseEnter(eventargs);
+	}
+
+	protected override void OnMouseMove(MouseEventArgs e)
+	{
+		if (_keyboardFocus)
+		{
+			_keyboardFocus = false;
+		}
+		base.OnMouseMove(e);
 	}
 
 	protected override void OnMouseLeave(EventArgs eventargs)
@@ -357,6 +494,17 @@ internal sealed class SwitchCheckBox : CheckBox
 			Invalidate();
 		}
 		base.OnPreviewKeyDown(e);
+	}
+
+	protected override void Dispose(bool disposing)
+	{
+		if (disposing)
+		{
+			_firstShowTimer?.Stop();
+			_firstShowTimer?.Dispose();
+			_firstShowTimer = null;
+		}
+		base.Dispose(disposing);
 	}
 }
 
@@ -403,6 +551,10 @@ internal sealed class SegmentedControl : Control
 
 	private bool _keyboardFocus;
 
+	private bool _firstShowRepaintDone;
+
+	private Timer? _firstShowTimer;
+
 	protected override bool ShowFocusCues => false;
 
 	internal void ClearKeyboardFocusCue()
@@ -441,6 +593,47 @@ internal sealed class SegmentedControl : Control
 		Cursor = Cursors.Hand;
 		TabStop = true;
 		AccessibleRole = AccessibleRole.PageTabList;
+	}
+
+	protected override void OnHandleCreated(EventArgs e)
+	{
+		base.OnHandleCreated(e);
+		ScheduleFirstShowRepaint();
+	}
+
+	protected override void OnVisibleChanged(EventArgs e)
+	{
+		base.OnVisibleChanged(e);
+		if (Visible)
+		{
+			ScheduleFirstShowRepaint();
+		}
+	}
+
+	private void ScheduleFirstShowRepaint()
+	{
+		if (_firstShowRepaintDone || _firstShowTimer != null || !IsHandleCreated || !Visible)
+		{
+			return;
+		}
+		_firstShowTimer = new Timer
+		{
+			Interval = 140
+		};
+		_firstShowTimer.Tick += (object? _, EventArgs _) =>
+		{
+			_firstShowTimer?.Stop();
+			_firstShowTimer?.Dispose();
+			_firstShowTimer = null;
+			if (IsDisposed || Disposing)
+			{
+				return;
+			}
+			_firstShowRepaintDone = true;
+			Invalidate();
+			Update();
+		};
+		_firstShowTimer.Start();
 	}
 
 	protected override void OnPaint(PaintEventArgs e)
@@ -492,7 +685,22 @@ internal sealed class SegmentedControl : Control
 			_hoverIndex = hover;
 			Invalidate();
 		}
+		if (_keyboardFocus)
+		{
+			_keyboardFocus = false;
+			Invalidate();
+		}
 		base.OnMouseMove(e);
+	}
+
+	protected override void OnMouseEnter(EventArgs e)
+	{
+		if (_keyboardFocus)
+		{
+			_keyboardFocus = false;
+			Invalidate();
+		}
+		base.OnMouseEnter(e);
 	}
 
 	protected override void OnMouseLeave(EventArgs e)
@@ -575,6 +783,17 @@ internal sealed class SegmentedControl : Control
 			}
 		}
 		return -1;
+	}
+
+	protected override void Dispose(bool disposing)
+	{
+		if (disposing)
+		{
+			_firstShowTimer?.Stop();
+			_firstShowTimer?.Dispose();
+			_firstShowTimer = null;
+		}
+		base.Dispose(disposing);
 	}
 }
 

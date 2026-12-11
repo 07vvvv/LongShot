@@ -174,6 +174,14 @@ public sealed class SettingsForm : HotkeyHostForm
 	internal bool CurrentPageHasScrollbarsForTest => _pages[_selectedPage] is ScrollableControl page
 		&& (page.HorizontalScroll.Visible || page.VerticalScroll.Visible);
 
+	internal Rectangle SaveButtonScreenBoundsForTest => _btnSaveSettings.RectangleToScreen(_btnSaveSettings.ClientRectangle);
+
+	internal Rectangle CaptureButtonScreenBoundsForTest => _btnCaptureNow.RectangleToScreen(_btnCaptureNow.ClientRectangle);
+
+	internal nint SaveButtonHandleForTest => _btnSaveSettings.Handle;
+
+	internal nint CaptureButtonHandleForTest => _btnCaptureNow.Handle;
+
 	internal void BuildAllTabsForTest()
 	{
 		EnsureAllTabsBuilt();
@@ -1202,6 +1210,7 @@ public sealed class SettingsForm : HotkeyHostForm
 		_segments.ClearKeyboardFocusCue();
 		_btnCaptureNow.ClearKeyboardFocusCue();
 		_btnSaveSettings.ClearKeyboardFocusCue();
+		RefreshPrimaryControls();
 		StartLog.Write("设置界面显示，进程启动以来 " + StartLog.SinceProcessStart());
 #if DEBUG
 		StartLog.Write($"STARTUP 已显示 {StartLog.SinceProcessStart()}");
@@ -1211,7 +1220,7 @@ public sealed class SettingsForm : HotkeyHostForm
 			if (!_startupUiPending)
 			{
 				_startupUiPending = true;
-				Update();
+				Refresh();
 				BeginInvoke(new Action(() =>
 				{
 					if (IsDisposed || Disposing)
@@ -1222,6 +1231,7 @@ public sealed class SettingsForm : HotkeyHostForm
 					_segments.ClearKeyboardFocusCue();
 					_btnCaptureNow.ClearKeyboardFocusCue();
 					_btnSaveSettings.ClearKeyboardFocusCue();
+					RefreshPrimaryControls();
 					if (_pages[_selectedPage] == null)
 					{
 						SelectPage(_selectedPage);
@@ -1241,6 +1251,13 @@ public sealed class SettingsForm : HotkeyHostForm
 		{
 			_startupUiPending = false;
 		}
+	}
+
+	private void RefreshPrimaryControls()
+	{
+		_segments.Refresh();
+		_btnCaptureNow.Refresh();
+		_btnSaveSettings.Refresh();
 	}
 
 	private void EnsureOnScreen()
