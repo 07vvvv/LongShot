@@ -145,6 +145,8 @@ public sealed class RegionSelectorForm : Form
 
 	private volatile bool _finishAfterWheelQueue;
 
+	private bool _timerGrabRunning;
+
 	private bool _wheelPumpRunning;
 
 	private bool _finishSettlementVerified;
@@ -270,7 +272,7 @@ public sealed class RegionSelectorForm : Form
 		AutoScaleMode = AutoScaleMode.Dpi;
 		_mouseProc = OnMouseHook;
 		_keyboardProc = OnKeyboardHook;
-		_timer.Tick += (object? _, EventArgs _) => GrabOnce();
+		_timer.Tick += (object? _, EventArgs _) => GrabOnceAsync();
 	}
 
 	internal bool InvokeHookForTest(int message)
@@ -564,7 +566,7 @@ public sealed class RegionSelectorForm : Form
 			ShowHud();
 			InstallMouseHook();
 			GrabOnce();
-			SetTimerInterval(_settings.AdaptiveCapture ? ActiveCaptureIntervalMs + 30 : _settings.CompatibilityIntervalMs);
+			SetTimerInterval(_settings.AdaptiveCapture ? IdleCaptureIntervalMs : _settings.CompatibilityIntervalMs);
 			_timer.Start();
 		}
 		catch (Exception ex)
@@ -992,7 +994,7 @@ public sealed class RegionSelectorForm : Form
 		}
 		_hud?.SetTitle(_finishAfterWheelQueue ? "正在确认最终画面…" : CaptureHud.ReadyTitle);
 		UpdateHud();
-		AdjustTimer(moved: true);
+		AdjustTimer(moved: false);
 #if DEBUG
 		if (HeadlessForTest)
 		{
@@ -1312,7 +1314,7 @@ public sealed class RegionSelectorForm : Form
 		}
 		_hud?.SetTitle(CaptureHud.ReadyTitle);
 		UpdateHud();
-		AdjustTimer(moved: true);
+		AdjustTimer(moved: false);
 #if DEBUG
 		if (HeadlessForTest)
 		{
@@ -1425,6 +1427,62 @@ public sealed class RegionSelectorForm : Form
 			_skipped++;
 			StartLog.Write("抓帧失败，跳过这一帧：" + ex.GetType().Name + " " + ex.Message);
 			UpdateHud();
+		}
+	}
+
+	private async void GrabOnceAsync()
+	{
+		if (_timerGrabRunning
+			|| !_capturing
+			|| _finishStarted
+			|| _finishAfterWheelQueue
+			|| _wheelPumpRunning
+			|| _nativeWheelCaptureRunning
+			|| _incompleteMessage != null)
+		{
+			return;
+		}
+		_timerGrabRunning = true;
+		try
+		{
+			ScreenFrame frame = await CaptureFrameAsync();
+			if (!_capturing
+				|| _finishStarted
+				|| _finishAfterWheelQueue
+				|| _wheelPumpRunning
+				|| _nativeWheelCaptureRunning
+				|| _incompleteMessage != null)
+			{
+				return;
+			}
+			FrameAlignment alignment = await Task.Run(() => EstimateAlignment(frame));
+			if (!_capturing
+				|| _finishStarted
+				|| _finishAfterWheelQueue
+				|| _wheelPumpRunning
+				|| _nativeWheelCaptureRunning
+				|| _incompleteMessage != null)
+			{
+				return;
+			}
+			if (alignment.Aligned)
+			{
+				ApplyAlignedFrame(frame, alignment);
+			}
+			else
+			{
+				HandleAlignmentMiss(frame, ignoreDynamicOnly: true);
+			}
+		}
+		catch (Exception ex)
+		{
+			_skipped++;
+			StartLog.Write("抓帧失败，跳过这一帧：" + ex.GetType().Name + " " + ex.Message);
+			UpdateHud();
+		}
+		finally
+		{
+			_timerGrabRunning = false;
 		}
 	}
 
@@ -1922,6 +1980,17 @@ public sealed class RegionSelectorForm : Form
 			return new FrameAlignment(Aligned: true, Dh: 0, FixedTopRows: 0, FixedBottomRows: 0);
 		}
 		int hint = EffectiveAlignmentHint();
+		FrameAlignment fast = EstimateAlignmentCore(
+			_previous,
+			screenFrame,
+			_first,
+			hint,
+			wheel: false,
+			_accumulator.Cursor);
+		if (fast.Aligned)
+		{
+			return fast;
+		}
 		(ScreenFrame alignPrev, ScreenFrame alignNext, ScreenFrame? alignFirst, _, _) =
 			FrameStitcher.PrepareAlignmentPair(_previous, screenFrame, _first, hint);
 		FrameAlignment alignment = EstimateAlignmentCore(
@@ -1985,6 +2054,19 @@ public sealed class RegionSelectorForm : Form
 		int hint = EffectiveAlignmentHint();
 		return await Task.Run(delegate
 		{
+			FrameAlignment fast = EstimateAlignmentCore(
+				previous,
+				screenFrame,
+				first,
+				hint,
+				wheel: true,
+				cursor);
+			if (fast.Aligned
+				&& !(Math.Abs(hint) >= screenFrame.Height * 3 / 4
+					&& Math.Abs(fast.Dh) <= Math.Max(8, screenFrame.Height / 64)))
+			{
+				return fast;
+			}
 			(ScreenFrame alignPrev, ScreenFrame alignNext, ScreenFrame? alignFirst, _, _) =
 				FrameStitcher.PrepareAlignmentPair(previous, screenFrame, first, hint);
 			FrameAlignment alignment = EstimateAlignmentCore(
