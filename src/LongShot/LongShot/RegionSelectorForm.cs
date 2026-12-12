@@ -1979,7 +1979,7 @@ public sealed class RegionSelectorForm : Form
 				: TryAlignmentBands(alignPrev, alignNext, alignFirst, hint, wheel: true, cursor);
 			if (result.Aligned
 				&& Math.Abs(hint) >= screenFrame.Height * 3 / 4
-				&& Math.Abs(result.Dh) < screenFrame.Height / 4)
+				&& Math.Abs(result.Dh) <= Math.Max(8, screenFrame.Height / 64))
 			{
 				if (TraceAlignmentRejects)
 				{

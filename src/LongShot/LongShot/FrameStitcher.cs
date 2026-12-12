@@ -348,7 +348,10 @@ public static class FrameStitcher
 			&& first != null
 			&& !EdgeBandMatches(first, next, width, height, fixedTopRows, top: true))
 		{
-			fixedTopRows = 0;
+			if (!EdgeBandMatches(prev, next, width, height, fixedTopRows, top: true))
+			{
+				fixedTopRows = 0;
+			}
 		}
 		if (fixedBottomRows > 0
 			&& first != null
