@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Linq;
 using System.Threading.Tasks;
 
@@ -83,6 +84,24 @@ public static class FrameStitcher
 			|| next.Gray.Length < width * height)
 		{
 			return (prev, next, first, 0, width);
+		}
+		List<Rectangle> staticOverlays = DetectStaticOverlayRegions(prev, next, width, height);
+		if (staticOverlays.Count > 0)
+		{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE static overlay rects {string.Join(",", staticOverlays.Select(item => $"{item.X},{item.Y},{item.Width},{item.Height}"))}");
+			}
+			prev = NeutralizeRegions(prev, staticOverlays);
+			next = NeutralizeRegions(next, staticOverlays);
+			if (first != null)
+			{
+				first = NeutralizeRegions(
+					first,
+					staticOverlays,
+					Math.Min(first.Width, width),
+					Math.Min(first.Height, height));
+			}
 		}
 		int direction = hint;
 		if (Math.Abs(direction) < 12 || Math.Abs(direction) > height - MinOverlapFor(height) - 1)
@@ -180,6 +199,10 @@ public static class FrameStitcher
 		if (TraceEnabled)
 		{
 			Console.WriteLine($"TRACE alignment columns {bestLeft}..{bestRight} shift={shift} width={width}");
+			if (staticOverlays.Count > 0)
+			{
+				Console.WriteLine($"TRACE static overlays {string.Join(",", staticOverlays.Select(item => $"{item.X},{item.Y},{item.Width},{item.Height}"))}");
+			}
 		}
 		return (neutralPrev, neutralNext, neutralFirst, bestLeft, bestRight);
 	}
@@ -198,6 +221,775 @@ public static class FrameStitcher
 			for (int column = right; column < frame.Width; column++)
 			{
 				gray[offset + column] = 127;
+			}
+		}
+		return new ScreenFrame
+		{
+			Width = frame.Width,
+			Height = frame.Height,
+			Pixels = frame.Pixels,
+			Gray = gray
+		};
+	}
+
+	private static List<Rectangle> DetectStaticOverlayRegions(
+		ScreenFrame prev,
+		ScreenFrame next,
+		int width,
+		int height)
+	{
+		List<Rectangle> regions = new List<Rectangle>();
+		if (width < 320 || height < 240
+			|| prev.Gray.Length < width * height
+			|| next.Gray.Length < width * height)
+		{
+			return regions;
+		}
+		int blockSize = Math.Clamp(Math.Min(width, height) / 40, 8, 18);
+		int columns = (width + blockSize - 1) / blockSize;
+		int rows = (height + blockSize - 1) / blockSize;
+		bool[] seedBlocks = new bool[columns * rows];
+		for (int blockY = 0; blockY < rows; blockY++)
+		{
+			int top = blockY * blockSize;
+			int bottom = Math.Min(height, top + blockSize);
+			for (int blockX = 0; blockX < columns; blockX++)
+			{
+				int left = blockX * blockSize;
+				int right = Math.Min(width, left + blockSize);
+				if (right - left < 6 || bottom - top < 6)
+				{
+					continue;
+				}
+				int samples = 0;
+				int changed = 0;
+				int edges = 0;
+				for (int y = top; y < bottom; y++)
+				{
+					int offset = y * width;
+					for (int x = left; x < right; x++)
+					{
+						int before = prev.Gray[offset + x];
+						int after = next.Gray[offset + x];
+						if (Math.Abs(before - after) > 3)
+						{
+							changed++;
+						}
+						if (x > left && Math.Abs(before - prev.Gray[offset + x - 1]) >= 16)
+						{
+							edges++;
+						}
+						samples++;
+					}
+				}
+				if (samples == 0)
+				{
+					continue;
+				}
+				int maximumChanged = Math.Max(4, samples / 4);
+				int minimumEdges = Math.Max(2, samples / 80);
+				seedBlocks[blockY * columns + blockX] =
+					changed <= maximumChanged && edges >= minimumEdges;
+			}
+		}
+		bool[] staticBlocks = new bool[seedBlocks.Length];
+		for (int blockY = 0; blockY < rows; blockY++)
+		{
+			for (int blockX = 0; blockX < columns; blockX++)
+			{
+				if (!seedBlocks[blockY * columns + blockX])
+				{
+					continue;
+				}
+				for (int offsetY = -1; offsetY <= 1; offsetY++)
+				{
+					int targetY = blockY + offsetY;
+					if (targetY < 0 || targetY >= rows)
+					{
+						continue;
+					}
+					for (int offsetX = -1; offsetX <= 1; offsetX++)
+					{
+						int targetX = blockX + offsetX;
+						if (targetX >= 0 && targetX < columns)
+						{
+							staticBlocks[targetY * columns + targetX] = true;
+						}
+					}
+				}
+			}
+		}
+		regions.AddRange(DetectDenseStaticRectangles(
+			seedBlocks,
+			columns,
+			rows,
+			blockSize,
+			width,
+			height,
+			prev.Gray));
+		bool[] visited = new bool[staticBlocks.Length];
+		Queue<int> pending = new Queue<int>();
+		for (int start = 0; start < staticBlocks.Length; start++)
+		{
+			if (!staticBlocks[start] || visited[start])
+			{
+				continue;
+			}
+			pending.Enqueue(start);
+			visited[start] = true;
+			int count = 0;
+			int minBlockX = columns;
+			int minBlockY = rows;
+			int maxBlockX = -1;
+			int maxBlockY = -1;
+			int seedCount = 0;
+			int seedMinBlockX = columns;
+			int seedMinBlockY = rows;
+			int seedMaxBlockX = -1;
+			int seedMaxBlockY = -1;
+			while (pending.Count > 0)
+			{
+				int index = pending.Dequeue();
+				int blockX = index % columns;
+				int blockY = index / columns;
+				count++;
+				minBlockX = Math.Min(minBlockX, blockX);
+				minBlockY = Math.Min(minBlockY, blockY);
+				maxBlockX = Math.Max(maxBlockX, blockX);
+				maxBlockY = Math.Max(maxBlockY, blockY);
+				if (seedBlocks[index])
+				{
+					seedCount++;
+					seedMinBlockX = Math.Min(seedMinBlockX, blockX);
+					seedMinBlockY = Math.Min(seedMinBlockY, blockY);
+					seedMaxBlockX = Math.Max(seedMaxBlockX, blockX);
+					seedMaxBlockY = Math.Max(seedMaxBlockY, blockY);
+				}
+				Visit(blockX - 1, blockY);
+				Visit(blockX + 1, blockY);
+				Visit(blockX, blockY - 1);
+				Visit(blockX, blockY + 1);
+			}
+			if (seedCount == 0)
+			{
+				continue;
+			}
+			int seedLeft = seedMinBlockX * blockSize;
+			int seedTop = seedMinBlockY * blockSize;
+			int seedRight = Math.Min(width, (seedMaxBlockX + 1) * blockSize);
+			int seedBottom = Math.Min(height, (seedMaxBlockY + 1) * blockSize);
+			int regionWidth = seedRight - seedLeft;
+			int regionHeight = seedBottom - seedTop;
+			int boxBlocks = (maxBlockX - minBlockX + 1) * (maxBlockY - minBlockY + 1);
+			double density = count / (double)Math.Max(1, boxBlocks);
+			int seedBoxBlocks = (seedMaxBlockX - seedMinBlockX + 1) * (seedMaxBlockY - seedMinBlockY + 1);
+			double seedDensity = seedCount / (double)Math.Max(1, seedBoxBlocks);
+			double areaRatio = (double)regionWidth * regionHeight / ((double)width * height);
+			double centerY = (seedTop + seedBottom) / 2.0 / height;
+			bool dominantOverlay = areaRatio >= 0.06
+				&& regionWidth >= width / 5
+				&& regionHeight >= height / 4;
+			bool largeCentralOverlay = areaRatio >= 0.10
+				&& regionWidth >= width / 5
+				&& regionHeight >= height / 10
+				&& centerY >= 0.15
+				&& centerY <= 0.85;
+			bool meaningfulSize = dominantOverlay || largeCentralOverlay;
+			bool notWholeFrame = regionWidth <= width * 15 / 16 || regionHeight <= height * 15 / 16;
+			if (TraceEnabled && count >= 8)
+			{
+				Console.WriteLine($"TRACE overlay component blocks={count} box={regionWidth}x{regionHeight} density={density:F2} seed={seedDensity:F2} area={areaRatio:F2} size={meaningfulSize} whole={!notWholeFrame}");
+			}
+			bool overlapsExisting = regions.Any(existing =>
+			{
+				int left = Math.Max(existing.Left, seedLeft);
+				int top = Math.Max(existing.Top, seedTop);
+				int right = Math.Min(existing.Right, seedRight);
+				int bottom = Math.Min(existing.Bottom, seedBottom);
+				int overlap = Math.Max(0, right - left) * Math.Max(0, bottom - top);
+				return overlap >= (long)regionWidth * regionHeight * 3 / 4;
+			});
+			if (meaningfulSize
+				&& notWholeFrame
+				&& areaRatio <= 0.55
+				&& RegionHasOverlayContrast(
+					prev.Gray,
+					width,
+					height,
+					seedLeft,
+					seedTop,
+					regionWidth,
+					regionHeight)
+				&& density >= 0.55
+				&& seedDensity >= 0.25
+				&& !overlapsExisting)
+			{
+				const int Padding = 6;
+				regions.Add(new Rectangle(
+					Math.Max(0, seedLeft - Padding),
+					Math.Max(0, seedTop - Padding),
+					Math.Min(width, seedRight + Padding) - Math.Max(0, seedLeft - Padding),
+					Math.Min(height, seedBottom + Padding) - Math.Max(0, seedTop - Padding)));
+			}
+		}
+		List<Rectangle> refined = new List<Rectangle>(regions.Count);
+		foreach (Rectangle region in regions)
+		{
+			Rectangle core = FindStaticCore(prev.Gray, next.Gray, width, height, region);
+			if (core.Width < width / 6
+				|| core.Height < height / 10
+				|| core.Width * (long)core.Height > width * (long)height * 11 / 20)
+			{
+				continue;
+			}
+			if (!RegionHasOverlayContrast(
+				prev.Gray,
+				width,
+				height,
+				core.Left,
+				core.Top,
+				core.Width,
+				core.Height,
+				minimumDeviation: 45.0))
+			{
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE overlay core contrast rejected {core.X},{core.Y},{core.Width},{core.Height}");
+				}
+				continue;
+			}
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE overlay core {core.X},{core.Y},{core.Width},{core.Height}");
+			}
+			refined.Add(core);
+		}
+		regions = refined;
+		if (regions.Count > 1)
+		{
+			regions = MergeRegions(regions, width, height);
+		}
+		return regions;
+
+		void Visit(int blockX, int blockY)
+		{
+			if (blockX < 0 || blockX >= columns || blockY < 0 || blockY >= rows)
+			{
+				return;
+			}
+			int index = blockY * columns + blockX;
+			if (!staticBlocks[index] || visited[index])
+			{
+				return;
+			}
+			visited[index] = true;
+			pending.Enqueue(index);
+		}
+	}
+
+	private static List<Rectangle> DetectDenseStaticRectangles(
+		bool[] seedBlocks,
+		int columns,
+		int rows,
+		int blockSize,
+		int width,
+		int height,
+		byte[] gray)
+	{
+		List<Rectangle> result = new List<Rectangle>();
+		if (columns < 8 || rows < 8)
+		{
+			return result;
+		}
+		int[] integral = new int[(columns + 1) * (rows + 1)];
+		for (int y = 0; y < rows; y++)
+		{
+			int rowSum = 0;
+			int rowOffset = (y + 1) * (columns + 1);
+			int previousOffset = y * (columns + 1);
+			for (int x = 0; x < columns; x++)
+			{
+				rowSum += seedBlocks[y * columns + x] ? 1 : 0;
+				integral[rowOffset + x + 1] = integral[previousOffset + x + 1] + rowSum;
+			}
+		}
+		double[] fractions = { 0.18, 0.24, 0.30, 0.36, 0.42, 0.50, 0.60 };
+		List<(Rectangle Region, double Score)> candidates = new List<(Rectangle, double)>();
+		foreach (double widthFraction in fractions)
+		{
+			int windowWidth = Math.Clamp((int)Math.Round(columns * widthFraction), 4, columns);
+			foreach (double heightFraction in fractions)
+			{
+				int windowHeight = Math.Clamp((int)Math.Round(rows * heightFraction), 4, rows);
+				int stepX = Math.Max(1, windowWidth / 8);
+				int stepY = Math.Max(1, windowHeight / 8);
+				for (int top = 0; top + windowHeight <= rows; top += stepY)
+				{
+					for (int left = 0; left + windowWidth <= columns; left += stepX)
+					{
+						int count = IntegralSum(
+							integral,
+							columns,
+							left,
+							top,
+							windowWidth,
+							windowHeight);
+						double density = count / (double)Math.Max(1, windowWidth * windowHeight);
+						if (density < 0.30)
+						{
+							continue;
+						}
+						int boxLeft = left * blockSize;
+						int boxTop = top * blockSize;
+						int boxRight = Math.Min(width, (left + windowWidth) * blockSize);
+						int boxBottom = Math.Min(height, (top + windowHeight) * blockSize);
+						int boxWidth = boxRight - boxLeft;
+						int boxHeight = boxBottom - boxTop;
+						double areaRatio = (double)boxWidth * boxHeight / ((double)width * height);
+						double centerY = (boxTop + boxBottom) / 2.0 / height;
+						if (boxWidth < width / 5
+							|| boxHeight < height / 10
+							|| areaRatio < 0.06
+							|| centerY < 0.12
+							|| centerY > 0.88)
+						{
+							continue;
+						}
+						candidates.Add((new Rectangle(boxLeft, boxTop, boxWidth, boxHeight), density));
+					}
+				}
+			}
+		}
+		candidates.Sort((a, b) =>
+		{
+			int areaOrder = ((long)b.Region.Width * b.Region.Height)
+				.CompareTo((long)a.Region.Width * a.Region.Height);
+			return areaOrder != 0 ? areaOrder : b.Score.CompareTo(a.Score);
+		});
+		foreach (var candidate in candidates)
+		{
+			Rectangle box = candidate.Region;
+			int leftBlock = Math.Clamp(box.Left / blockSize, 0, columns - 1);
+			int topBlock = Math.Clamp(box.Top / blockSize, 0, rows - 1);
+			int rightBlock = Math.Clamp((box.Right + blockSize - 1) / blockSize, leftBlock + 1, columns);
+			int bottomBlock = Math.Clamp((box.Bottom + blockSize - 1) / blockSize, topBlock + 1, rows);
+			TrimSeedRectangle(
+				seedBlocks,
+				columns,
+				rows,
+				ref leftBlock,
+				ref topBlock,
+				ref rightBlock,
+				ref bottomBlock);
+			int seedCount = 0;
+			int seedLeft = columns;
+			int seedTop = rows;
+			int seedRight = -1;
+			int seedBottom = -1;
+			for (int y = topBlock; y < bottomBlock; y++)
+			{
+				for (int x = leftBlock; x < rightBlock; x++)
+				{
+					if (!seedBlocks[y * columns + x])
+					{
+						continue;
+					}
+					seedCount++;
+					seedLeft = Math.Min(seedLeft, x);
+					seedTop = Math.Min(seedTop, y);
+					seedRight = Math.Max(seedRight, x);
+					seedBottom = Math.Max(seedBottom, y);
+				}
+			}
+			if (seedCount < 12 || seedRight < seedLeft || seedBottom < seedTop)
+			{
+				continue;
+			}
+			int regionLeft = seedLeft * blockSize;
+			int regionTop = seedTop * blockSize;
+			int regionRight = Math.Min(width, (seedRight + 1) * blockSize);
+			int regionBottom = Math.Min(height, (seedBottom + 1) * blockSize);
+			int regionWidth = regionRight - regionLeft;
+			int regionHeight = regionBottom - regionTop;
+			int seedBoxBlocks = (seedRight - seedLeft + 1) * (seedBottom - seedTop + 1);
+			double seedDensity = seedCount / (double)Math.Max(1, seedBoxBlocks);
+			double areaRatio = (double)regionWidth * regionHeight / ((double)width * height);
+			if (seedDensity < 0.30
+				|| areaRatio < 0.06
+				|| areaRatio > 0.55
+				|| regionWidth < width / 5
+				|| regionHeight < height / 10)
+			{
+				continue;
+			}
+			if (!RegionHasOverlayContrast(
+				gray,
+				width,
+				height,
+				regionLeft,
+				regionTop,
+				regionWidth,
+				regionHeight))
+			{
+				continue;
+			}
+			Rectangle region = new Rectangle(
+				Math.Max(0, regionLeft - 6),
+				Math.Max(0, regionTop - 6),
+				Math.Min(width, regionRight + 6) - Math.Max(0, regionLeft - 6),
+				Math.Min(height, regionBottom + 6) - Math.Max(0, regionTop - 6));
+			bool duplicate = result.Any(existing =>
+			{
+				int left = Math.Max(existing.Left, region.Left);
+				int top = Math.Max(existing.Top, region.Top);
+				int right = Math.Min(existing.Right, region.Right);
+				int bottom = Math.Min(existing.Bottom, region.Bottom);
+				int overlap = Math.Max(0, right - left) * Math.Max(0, bottom - top);
+				return overlap >= (long)Math.Min(existing.Width * existing.Height, region.Width * region.Height) / 2;
+			});
+			if (!duplicate)
+			{
+				result.Add(region);
+			}
+			if (result.Count >= 1)
+			{
+				break;
+			}
+		}
+		return result;
+	}
+
+	private static Rectangle FindStaticCore(
+		byte[] previous,
+		byte[] current,
+		int width,
+		int height,
+		Rectangle region)
+	{
+		int marginX = Math.Clamp(width / 8, 32, 120);
+		int marginY = Math.Clamp(height / 6, 48, 160);
+		int left = Math.Clamp(region.Left - marginX, 0, width);
+		int right = Math.Clamp(region.Right + marginX, left, width);
+		int top = Math.Clamp(region.Top - marginY, 0, height);
+		int bottom = Math.Clamp(region.Bottom + marginY, top, height);
+		if (right - left < 40 || bottom - top < 40
+			|| previous.Length < width * height
+			|| current.Length < width * height)
+		{
+			return Rectangle.Empty;
+		}
+		const int CellSize = 8;
+		int columns = (right - left) / CellSize;
+		int rows = (bottom - top) / CellSize;
+		if (columns < 8 || rows < 8)
+		{
+			return Rectangle.Empty;
+		}
+		bool[] stable = new bool[columns * rows];
+		for (int cellY = 0; cellY < rows; cellY++)
+		{
+			int cellTop = top + cellY * CellSize;
+			for (int cellX = 0; cellX < columns; cellX++)
+			{
+				int cellLeft = left + cellX * CellSize;
+				int changed = 0;
+				int samples = 0;
+				for (int y = cellTop; y < cellTop + CellSize; y += 2)
+				{
+					int offset = y * width;
+					for (int x = cellLeft; x < cellLeft + CellSize; x += 2)
+					{
+						if (Math.Abs(previous[offset + x] - current[offset + x]) > 3)
+						{
+							changed++;
+						}
+						samples++;
+					}
+				}
+				stable[cellY * columns + cellX] = changed <= Math.Max(1, samples / 16);
+			}
+		}
+		double[] columnCoverage = new double[columns];
+		for (int cellX = 0; cellX < columns; cellX++)
+		{
+			int count = 0;
+			for (int cellY = 0; cellY < rows; cellY++)
+			{
+				if (stable[cellY * columns + cellX])
+				{
+					count++;
+				}
+			}
+			columnCoverage[cellX] = count / (double)rows;
+		}
+		(int columnStart, int columnLength) = LongestCoveredRun(columnCoverage, 0.50);
+		if (columnLength < Math.Max(10, columns / 5))
+		{
+			return Rectangle.Empty;
+		}
+		double[] rowCoverage = new double[rows];
+		for (int cellY = 0; cellY < rows; cellY++)
+		{
+			int count = 0;
+			for (int cellX = columnStart; cellX < columnStart + columnLength; cellX++)
+			{
+				if (stable[cellY * columns + cellX])
+				{
+					count++;
+				}
+			}
+			rowCoverage[cellY] = count / (double)columnLength;
+		}
+		(int rowStart, int rowLength) = LongestCoveredRun(rowCoverage, 0.50);
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE overlay coverage rows={rowStart}+{rowLength} columns={columnStart}+{columnLength}");
+		}
+		if (rowLength < Math.Max(5, rows / 10))
+		{
+			return Rectangle.Empty;
+		}
+		int bestLeft = left + columnStart * CellSize;
+		int bestTop = top + rowStart * CellSize;
+		int bestRight = left + (columnStart + columnLength) * CellSize;
+		int bestBottom = top + (rowStart + rowLength) * CellSize;
+		const int Padding = 6;
+		return Rectangle.FromLTRB(
+			Math.Max(0, bestLeft - Padding),
+			Math.Max(0, bestTop - Padding),
+			Math.Min(width, bestRight + Padding),
+			Math.Min(height, bestBottom + Padding));
+	}
+
+	private static (int Start, int Length) LongestCoveredRun(double[] coverage, double minimum)
+	{
+		int bestStart = 0;
+		int bestLength = 0;
+		int runStart = 0;
+		int runLength = 0;
+		for (int index = 0; index < coverage.Length; index++)
+		{
+			if (coverage[index] >= minimum)
+			{
+				if (runLength == 0)
+				{
+					runStart = index;
+				}
+				runLength++;
+				if (runLength > bestLength)
+				{
+					bestStart = runStart;
+					bestLength = runLength;
+				}
+			}
+			else
+			{
+				runLength = 0;
+			}
+		}
+		return (bestStart, bestLength);
+	}
+
+	private static void TrimSeedRectangle(
+		bool[] seedBlocks,
+		int columns,
+		int rows,
+		ref int left,
+		ref int top,
+		ref int right,
+		ref int bottom)
+	{
+		const double EdgeSeedFraction = 0.18;
+		bool changed = true;
+		while (changed)
+		{
+			changed = false;
+			if (right - left > 8)
+			{
+				int count = 0;
+				for (int y = top; y < bottom; y++)
+				{
+					if (seedBlocks[y * columns + left])
+					{
+						count++;
+					}
+				}
+				if (count / (double)Math.Max(1, bottom - top) < EdgeSeedFraction)
+				{
+					left++;
+					changed = true;
+				}
+			}
+			if (right - left > 8)
+			{
+				int count = 0;
+				for (int y = top; y < bottom; y++)
+				{
+					if (seedBlocks[y * columns + right - 1])
+					{
+						count++;
+					}
+				}
+				if (count / (double)Math.Max(1, bottom - top) < EdgeSeedFraction)
+				{
+					right--;
+					changed = true;
+				}
+			}
+			if (bottom - top > 8)
+			{
+				int count = 0;
+				for (int x = left; x < right; x++)
+				{
+					if (seedBlocks[top * columns + x])
+					{
+						count++;
+					}
+				}
+				if (count / (double)Math.Max(1, right - left) < EdgeSeedFraction)
+				{
+					top++;
+					changed = true;
+				}
+			}
+			if (bottom - top > 8)
+			{
+				int count = 0;
+				for (int x = left; x < right; x++)
+				{
+					if (seedBlocks[(bottom - 1) * columns + x])
+					{
+						count++;
+					}
+				}
+				if (count / (double)Math.Max(1, right - left) < EdgeSeedFraction)
+				{
+					bottom--;
+					changed = true;
+				}
+			}
+		}
+	}
+
+	private static bool RegionHasOverlayContrast(
+		byte[] gray,
+		int width,
+		int height,
+		int left,
+		int top,
+		int regionWidth,
+		int regionHeight,
+		double minimumDeviation = 75.0)
+	{
+		if (gray.Length < width * height || regionWidth <= 0 || regionHeight <= 0)
+		{
+			return false;
+		}
+		int right = Math.Min(width, left + regionWidth);
+		int bottom = Math.Min(height, top + regionHeight);
+		int sampleStep = Math.Max(1, Math.Min(regionWidth, regionHeight) / 120);
+		long sum = 0L;
+		long sumSquares = 0L;
+		int samples = 0;
+		for (int y = Math.Max(0, top); y < bottom; y += sampleStep)
+		{
+			int offset = y * width;
+			for (int x = Math.Max(0, left); x < right; x += sampleStep)
+			{
+				int value = gray[offset + x];
+				sum += value;
+				sumSquares += value * value;
+				samples++;
+			}
+		}
+		if (samples < 64)
+		{
+			return false;
+		}
+		double mean = sum / (double)samples;
+		double variance = Math.Max(0.0, sumSquares / (double)samples - mean * mean);
+		return Math.Sqrt(variance) >= minimumDeviation || mean <= 212.0;
+	}
+
+	private static int IntegralSum(
+		int[] integral,
+		int columns,
+		int left,
+		int top,
+		int width,
+		int height)
+	{
+		int stride = columns + 1;
+		int right = left + width;
+		int bottom = top + height;
+		return integral[bottom * stride + right]
+			- integral[top * stride + right]
+			- integral[bottom * stride + left]
+			+ integral[top * stride + left];
+	}
+
+	private static List<Rectangle> MergeRegions(List<Rectangle> source, int width, int height)
+	{
+		List<Rectangle> merged = new List<Rectangle>(source);
+		bool changed = true;
+		while (changed)
+		{
+			changed = false;
+			for (int first = 0; first < merged.Count; first++)
+			{
+				for (int second = first + 1; second < merged.Count; second++)
+				{
+					Rectangle a = merged[first];
+					Rectangle b = merged[second];
+					Rectangle padded = Rectangle.Inflate(a, 4, 4);
+					if (!padded.IntersectsWith(b))
+					{
+						continue;
+					}
+					int left = Math.Min(a.Left, b.Left);
+					int top = Math.Min(a.Top, b.Top);
+					int right = Math.Min(width, Math.Max(a.Right, b.Right));
+					int bottom = Math.Min(height, Math.Max(a.Bottom, b.Bottom));
+					merged[first] = Rectangle.FromLTRB(left, top, right, bottom);
+					merged.RemoveAt(second);
+					changed = true;
+					break;
+				}
+				if (changed)
+				{
+					break;
+				}
+			}
+		}
+		return merged;
+	}
+
+	private static ScreenFrame NeutralizeRegions(ScreenFrame frame, List<Rectangle> regions)
+	{
+		return NeutralizeRegions(frame, regions, frame.Width, frame.Height);
+	}
+
+	private static ScreenFrame NeutralizeRegions(ScreenFrame frame, List<Rectangle> regions, int width, int height)
+	{
+		if (regions.Count == 0 || width <= 0 || height <= 0)
+		{
+			return frame;
+		}
+		byte[] gray = new byte[frame.Gray.Length];
+		Array.Copy(frame.Gray, gray, frame.Gray.Length);
+		foreach (Rectangle region in regions)
+		{
+			int left = Math.Clamp(region.Left, 0, width);
+			int right = Math.Clamp(region.Right, left, width);
+			int top = Math.Clamp(region.Top, 0, height);
+			int bottom = Math.Clamp(region.Bottom, top, height);
+			for (int y = top; y < bottom; y++)
+			{
+				int offset = y * frame.Width;
+				for (int x = left; x < right; x++)
+				{
+					gray[offset + x] = 127;
+				}
 			}
 		}
 		return new ScreenFrame
@@ -330,12 +1122,31 @@ public static class FrameStitcher
 		ref int fixedTopRows,
 		ref int fixedBottomRows,
 		ScreenFrame? first,
-		out string reason)
+		out string reason,
+		int hint = 0)
 	{
 		reason = string.Empty;
 		if (dh == 0)
 		{
 			return true;
+		}
+		int expectedShift = Math.Abs(hint);
+		int detectedShift = Math.Abs(dh);
+		if (expectedShift >= 12
+			&& Math.Abs(detectedShift - expectedShift) > Math.Max(96, expectedShift / 2))
+		{
+			reason = $"滚动跨度异常 dh={detectedShift} hint={expectedShift}";
+			return false;
+		}
+		if (expectedShift >= 12 && Math.Sign(dh) != Math.Sign(hint))
+		{
+			reason = $"滚动方向相反 dh={dh} hint={hint}";
+			return false;
+		}
+		if (expectedShift >= 32 && detectedShift <= Math.Max(6, expectedShift / 8))
+		{
+			reason = $"滚动幅度过小 dh={detectedShift} hint={expectedShift}";
+			return false;
 		}
 		int width = Math.Min(prev.Width, next.Width);
 		int height = Math.Min(prev.Height, next.Height);
@@ -355,14 +1166,28 @@ public static class FrameStitcher
 		}
 		if (fixedBottomRows > 0
 			&& first != null
+			&& fixedBottomRows < Math.Max(8, height / 20))
+		{
+			fixedBottomRows = 0;
+		}
+		if (fixedBottomRows > 0
+			&& first != null
 			&& !EdgeBandMatches(first, next, width, height, fixedBottomRows, top: false))
 		{
-			reason = "底部未刷新";
-			return false;
+			if (EdgeBandMatches(prev, next, width, height, fixedBottomRows, top: false))
+			{
+				reason = "底部未刷新";
+				return false;
+			}
+			fixedBottomRows = 0;
 		}
 		int maximumInsets = height - MinOverlapFor(height);
 		fixedTopRows = Math.Clamp(fixedTopRows, 0, maximumInsets);
 		fixedBottomRows = Math.Clamp(fixedBottomRows, 0, maximumInsets - fixedTopRows);
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE validate dh={dh} fixed={fixedTopRows}/{fixedBottomRows} width={width} height={height}");
+		}
 		int contentTop = fixedTopRows;
 		int contentBottom = height - fixedBottomRows;
 		int shift = Math.Abs(dh);
@@ -449,19 +1274,30 @@ public static class FrameStitcher
 			double seamShift = seamShiftSum / evidenced;
 			double seamZero = seamZeroSum / evidenced;
 			double seamBadFraction = seamBadRows / (double)evidenced;
+			bool smallSeam = seamShift <= 56.0;
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE seam dh={dh} shift={seamShift:F1} zero={seamZero:F2} bad={seamBadFraction:F2} good={seamGoodRows}/{evidenced}");
+			}
 			int minimumGoodRows = Math.Max(3, evidenced / 5);
 			int maximumBadRows = Math.Max(4, (evidenced * 3) / 5);
-			if (seamZero <= 0.75 && seamShift >= 2.5 && seamGoodRows < minimumGoodRows)
+			if (seamZero <= 0.75
+				&& seamShift >= (smallSeam ? 50.0 : 2.5)
+				&& seamGoodRows < minimumGoodRows)
 			{
 				reason = $"接缝未刷新 shift={seamShift:F1}";
 				return false;
 			}
-			if (seamBadRows >= maximumBadRows && seamGoodRows < minimumGoodRows)
+			bool severeBad = seamBadRows >= maximumBadRows
+				&& seamGoodRows < minimumGoodRows
+				&& (!smallSeam || seamBadFraction >= 0.92 || seamShift >= 40.0);
+			if (severeBad)
 			{
 				reason = $"接缝错位 shift={seamShift:F1} bad={seamBadFraction:F2} good={seamGoodRows}/{evidenced}";
 				return false;
 			}
-			if (seamShift >= 28.0 && seamBadRows >= (evidenced * 3) / 4)
+			if (seamShift >= (smallSeam ? 50.0 : 28.0)
+				&& seamBadRows >= (evidenced * 3) / 4)
 			{
 				reason = $"接缝错位 shift={seamShift:F1} bad={seamBadFraction:F2}";
 				return false;
@@ -473,6 +1309,10 @@ public static class FrameStitcher
 			int nextEdgeStart = nextStart + overlap - edgeRows;
 			int prevEdgeStart = prevStart + overlap - edgeRows;
 			double edgeZero = EdgeSad(prev.Gray, next.Gray, width, prevEdgeStart, nextEdgeStart, edgeRows);
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE bottom edgeZeroCandidate={edgeZero:F2}");
+			}
 			if (edgeZero >= 10.0)
 			{
 				int windowRows = Math.Min(160, overlap);
@@ -480,6 +1320,8 @@ public static class FrameStitcher
 				int prevWindowStart = prevStart + overlap - windowRows;
 				int bestRun = 0;
 				int bestOffset = 0;
+				double bestRunAverage = double.MaxValue;
+				int bestStructuredRun = 0;
 				for (int offset = -64; offset <= 64; offset += 2)
 				{
 					if (offset == 0)
@@ -497,29 +1339,136 @@ public static class FrameStitcher
 						continue;
 					}
 					int run = 0;
+					int structuredRun = 0;
+					double runSum = 0.0;
 					for (int row = 0; row < availableRows; row++)
 					{
 						double sad = EdgeSad(prev.Gray, next.Gray, width, candidatePrev + row, nextWindowStart + row, 1);
 						if (sad <= 5.0)
 						{
 							run++;
+							if (prevStructured[candidatePrev + row])
+							{
+								structuredRun++;
+							}
+							runSum += sad;
 							if (run > bestRun)
 							{
 								bestRun = run;
 								bestOffset = offset;
+								bestRunAverage = runSum / run;
+								bestStructuredRun = structuredRun;
 							}
 						}
 						else
 						{
 							run = 0;
+							structuredRun = 0;
+							runSum = 0.0;
 						}
 					}
 				}
-				if (bestRun >= 40 && Math.Abs(bestOffset) >= 4)
+				int minimumMisalignedRun = Math.Max(64, windowRows * 3 / 4);
+				int minimumStructuredRun = Math.Max(12, bestRun / 5);
+				if (TraceEnabled)
+				{
+					Console.WriteLine($"TRACE bottom edgeZero={edgeZero:F2} offset={bestOffset} run={bestRun} structured={bestStructuredRun}/{minimumStructuredRun} avg={bestRunAverage:F2} minimum={minimumMisalignedRun}");
+				}
+				bool structuredEvidence = bestStructuredRun >= minimumStructuredRun;
+				bool exactShortOffset = structuredEvidence && bestRun >= 40 && bestRunAverage <= 1.2;
+				bool longOffset = structuredEvidence && bestRun >= minimumMisalignedRun;
+				if ((exactShortOffset || longOffset) && Math.Abs(bestOffset) >= 4)
 				{
 					reason = $"底部错位 offset={bestOffset} run={bestRun}";
 					return false;
 				}
+			}
+			if (overlap >= 700)
+			{
+			if (TraceEnabled)
+			{
+				Console.WriteLine($"TRACE append gate overlap={overlap} shift={shift} height={height}");
+			}
+			int appendStart = contentBottom - shift;
+			int appendRows = Math.Min(160, shift);
+			int nearMinimumRun = Math.Max(60, appendRows * 2 / 5);
+			for (int offset = -64; offset <= 64; offset++)
+			{
+				if (offset == 0)
+				{
+					continue;
+				}
+				if (offset % 16 == 0)
+				{
+					continue;
+				}
+				int candidatePrev = appendStart + offset;
+				if (candidatePrev < contentTop)
+				{
+					continue;
+				}
+				int availableRows = Math.Min(appendRows, contentBottom - candidatePrev);
+				if (availableRows < nearMinimumRun)
+				{
+					continue;
+				}
+				int run = 0;
+				int longestRun = 0;
+				double runSum = 0.0;
+				double longestAverage = double.MaxValue;
+				for (int row = 0; row < availableRows; row++)
+				{
+					double sad = EdgeSad(
+						prev.Gray,
+						next.Gray,
+						width,
+						candidatePrev + row,
+						appendStart + row,
+						1);
+					if (sad > 1.2 && candidatePrev + row + 1 < contentBottom)
+					{
+						int firstRow = (candidatePrev + row) * width;
+						int secondRow = firstRow + width;
+						int nextRow = (appendStart + row) * width;
+						long blendTotal = 0L;
+						int blendSamples = 0;
+						for (int column = 0; column < width; column += 4)
+						{
+							int blend = (prev.Gray[firstRow + column] + prev.Gray[secondRow + column]) / 2;
+							blendTotal += Math.Abs(blend - next.Gray[nextRow + column]);
+							blendSamples++;
+						}
+						if (blendSamples > 0)
+						{
+							sad = Math.Min(sad, blendTotal / (double)blendSamples);
+						}
+					}
+					if (sad <= 3.0)
+					{
+						run++;
+						runSum += sad;
+						if (run > longestRun)
+						{
+							longestRun = run;
+							longestAverage = runSum / run;
+						}
+					}
+					else
+					{
+						run = 0;
+						runSum = 0.0;
+					}
+				}
+				if (TraceEnabled && longestRun >= 20)
+				{
+					Console.WriteLine($"TRACE append offset={offset} run={longestRun} avg={longestAverage:F2}");
+				}
+				if (longestRun >= nearMinimumRun && longestAverage <= 1.0)
+				{
+					reason = $"底部内容重复 offset={offset} run={longestRun}";
+					return false;
+				}
+			}
 			}
 		}
 		if (AppendBlockRepeatsPrevious(
@@ -574,6 +1523,7 @@ public static class FrameStitcher
 		}
 		int appendStart = dh > 0 ? contentBottom - shift : contentTop;
 		int appendEnd = dh > 0 ? contentBottom : contentTop + shift;
+		int appendRows = Math.Max(1, appendEnd - appendStart);
 		int requiredRun = Math.Max(10, Math.Min(20, shift / 3));
 		int maximumEarlier = Math.Min(shift - 4, 128);
 		int bestEarlier = -1;
@@ -627,16 +1577,20 @@ public static class FrameStitcher
 
 		bool IsDuplicate(int earlier, (int Run, int Structured, double Average) scanned)
 		{
-			int minimumRun = earlier > 40
-				? Math.Max(requiredRun, shift / 2)
-				: requiredRun;
+			int minimumRun = Math.Max(requiredRun, appendRows / 3);
+			if (earlier > 40)
+			{
+				minimumRun = Math.Max(minimumRun, appendRows / 2);
+			}
 			return scanned.Run >= minimumRun
-				&& scanned.Structured >= requiredRun + 4;
+				&& scanned.Structured >= minimumRun + 4
+				&& scanned.Average <= 3.0;
 		}
 
 		(int Run, int Structured, double Average) ScanEarlier(int earlier)
 		{
 			int run = 0;
+			int longestRun = 0;
 			int structured = 0;
 			double errorSum = 0;
 			for (int row = appendStart; row < appendEnd; row++)
@@ -678,19 +1632,17 @@ public static class FrameStitcher
 				if (difference <= 5.0)
 				{
 					run++;
-					if (run >= requiredRun)
-					{
-						if (TraceEnabled)
-						{
-							Console.WriteLine($"TRACE repeat earlier={earlier} run={run} structured={structured} avg={errorSum / structured:F2}");
-						}
-						return (run, structured, errorSum / structured);
-					}
+					longestRun = Math.Max(longestRun, run);
 					continue;
 				}
 				run = 0;
 			}
-			return (run, structured, structured > 0 ? errorSum / structured : double.MaxValue);
+			double average = structured > 0 ? errorSum / structured : double.MaxValue;
+			if (TraceEnabled && longestRun >= requiredRun)
+			{
+				Console.WriteLine($"TRACE repeat earlier={earlier} run={longestRun} structured={structured} avg={average:F2}");
+			}
+			return (longestRun, structured, average);
 		}
 	}
 
@@ -1286,16 +2238,19 @@ public static class FrameStitcher
 		int nextStart = contentTop + ((dh < 0) ? shift : 0);
 		double sum = 0.0;
 		int matches = 0;
-		for (int row = 0; row < overlap; row++)
+		int samples = 0;
+		int rowStep = contentRows >= 600 ? 2 : 1;
+		for (int row = 0; row < overlap; row += rowStep)
 		{
 			double difference = Math.Abs(prevMeans[prevStart + row] - nextMeans[nextStart + row]);
 			sum += difference;
 			if (difference <= 1.5)
 			{
-				matches++;
+				matches += rowStep;
 			}
+			samples++;
 		}
-		return (Score: sum / (double)overlap, Matches: matches);
+		return (Score: samples > 0 ? sum / samples : double.MaxValue, Matches: Math.Min(overlap, matches));
 	}
 
 	private static bool VerifyStableCandidate(

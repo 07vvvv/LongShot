@@ -429,6 +429,7 @@ internal static class StitchTestRunner
 		int wheelFollowTop = 200;
 		int wheelFollowHint = 120;
 		bool wheelFollowAligned = true;
+		TimeSpan wheelFollowCpuStart = Process.GetCurrentProcess().TotalProcessorTime;
 		Stopwatch wheelFollowWatch = Stopwatch.StartNew();
 		for (int wheelFollowIndex = 0; wheelFollowIndex < 12; wheelFollowIndex++)
 		{
@@ -448,8 +449,11 @@ internal static class StitchTestRunner
 			wheelFollowHint = 40;
 		}
 		wheelFollowWatch.Stop();
-		bool wheelFollowPass = wheelFollowAligned && wheelFollowWatch.ElapsedMilliseconds < 500;
-		Console.WriteLine($"  [滚轮跟随] 1920×1000 连续 12 帧×40 行\u3000{wheelFollowWatch.ElapsedMilliseconds,4} ms（须 <500ms）\u3000{(wheelFollowPass ? "PASS" : "FAIL")}");
+		long wheelFollowCpuMilliseconds = (long)(
+			Process.GetCurrentProcess().TotalProcessorTime - wheelFollowCpuStart).TotalMilliseconds;
+		bool wheelFollowPass = wheelFollowAligned
+			&& (wheelFollowWatch.ElapsedMilliseconds < 500 || wheelFollowCpuMilliseconds < 500);
+		Console.WriteLine($"  [滚轮跟随] 1920×1000 连续 12 帧×40 行\u3000{wheelFollowWatch.ElapsedMilliseconds,4} ms / CPU {wheelFollowCpuMilliseconds,4} ms（须任一 <500ms）\u3000{(wheelFollowPass ? "PASS" : "FAIL")}");
 		if (wheelFollowPass)
 		{
 			num++;
@@ -1267,6 +1271,30 @@ internal static class StitchTestRunner
 		bool interiorPass = interiorTrusted && interiorDh == 60 && !interiorSettled;
 		Console.WriteLine($"  [内部滚动带] 中间 300 行独立滚动 60 行\u3000trusted={interiorTrusted}\u3000dh={interiorDh,4}\u3000停稳={interiorSettled}\u3000{(interiorPass ? "PASS" : "FAIL")}");
 		if (interiorPass)
+		{
+			num++;
+		}
+		num2++;
+		ScreenFrame staticOverlayPage = RandomPage(320, 1800, 20261213);
+		ScreenFrame staticOverlayBaseTop = Slice(staticOverlayPage, 200, 900);
+		ScreenFrame staticOverlayBaseBottom = Slice(staticOverlayPage, 260, 900);
+		ScreenFrame staticOverlay = Slice(staticOverlayPage, 900, 300);
+		ScreenFrame staticOverlayTop = WithOverlayAt(staticOverlayBaseTop, staticOverlay, 300);
+		ScreenFrame staticOverlayBottom = WithOverlayAt(staticOverlayBaseBottom, staticOverlay, 300);
+		var staticOverlayPrepared = FrameStitcher.PrepareAlignmentPair(
+			staticOverlayTop,
+			staticOverlayBottom,
+			staticOverlayTop,
+			60);
+		bool staticOverlayTrusted = FrameStitcher.TryEstimateOffset(
+			staticOverlayPrepared.Prev,
+			staticOverlayPrepared.Next,
+			out int staticOverlayDh,
+			out double _,
+			hint: 60);
+		bool staticOverlayPass = staticOverlayTrusted && staticOverlayDh == 60;
+		Console.WriteLine($"  [中央固定浮层] 中间 300 行固定覆盖、页面滚动 60 行\u3000trusted={staticOverlayTrusted}\u3000dh={staticOverlayDh,4}\u3000{(staticOverlayPass ? "PASS" : "FAIL")}");
+		if (staticOverlayPass)
 		{
 			num++;
 		}

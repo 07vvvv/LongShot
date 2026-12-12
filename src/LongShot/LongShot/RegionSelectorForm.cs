@@ -169,6 +169,8 @@ public sealed class RegionSelectorForm : Form
 
 	private int _lastDh;
 
+	private int _wheelDirectionHint;
+
 	private int _wheelStepsWithoutMotion;
 
 	private int _wheelRowsPerStandardStep;
@@ -401,6 +403,7 @@ public sealed class RegionSelectorForm : Form
 		_skipped = 0;
 		_missStreak = 0;
 		_lastDh = 0;
+		_wheelDirectionHint = 0;
 		_wheelStepsWithoutMotion = 0;
 		_wheelRowsPerStandardStep = 0;
 		ResetWheelQueueState();
@@ -628,6 +631,7 @@ public sealed class RegionSelectorForm : Form
 				}
 				if (parsed)
 				{
+					_wheelDirectionHint = -Math.Sign(delta);
 					RememberWheelTarget();
 					Interlocked.Exchange(
 						ref _wheelBoostUntilTicks,
@@ -1118,6 +1122,10 @@ public sealed class RegionSelectorForm : Form
 				if (_wheelQueue.TryDequeueBatch(DetermineWheelBatchSteps(), out int[] deltas))
 				{
 					tailSettled = false;
+					if (deltas.Length > 0)
+					{
+						_wheelDirectionHint = Math.Sign(deltas[0]);
+					}
 					_hud?.SetTitle(_finishAfterWheelQueue ? "正在补齐排队滚动…" : "滚动较快，正在自动分步补齐…");
 					Stopwatch stepWatch = Stopwatch.StartNew();
 					int deltaMagnitude = 0;
@@ -1913,18 +1921,28 @@ public sealed class RegionSelectorForm : Form
 		{
 			return new FrameAlignment(Aligned: true, Dh: 0, FixedTopRows: 0, FixedBottomRows: 0);
 		}
+		int hint = EffectiveAlignmentHint();
 		(ScreenFrame alignPrev, ScreenFrame alignNext, ScreenFrame? alignFirst, _, _) =
-			FrameStitcher.PrepareAlignmentPair(_previous, screenFrame, _first, _lastDh);
+			FrameStitcher.PrepareAlignmentPair(_previous, screenFrame, _first, hint);
 		FrameAlignment alignment = EstimateAlignmentCore(
 			alignPrev,
 			alignNext,
 			alignFirst,
-			_lastDh,
+			hint,
 			wheel: false,
 			_accumulator.Cursor);
 		return alignment.Aligned
 			? alignment
-			: TryAlignmentBands(alignPrev, alignNext, alignFirst, _lastDh, wheel: false, _accumulator.Cursor);
+			: TryAlignmentBands(alignPrev, alignNext, alignFirst, hint, wheel: false, _accumulator.Cursor);
+	}
+
+	private int EffectiveAlignmentHint()
+	{
+		if (_lastDh == 0 || _wheelDirectionHint == 0)
+		{
+			return _lastDh;
+		}
+		return Math.Abs(_lastDh) * _wheelDirectionHint;
 	}
 
 	private FrameAlignment ValidateAlignment(
@@ -1933,7 +1951,8 @@ public sealed class RegionSelectorForm : Form
 		int dh,
 		int fixedTop,
 		int fixedBottom,
-		ScreenFrame? first = null)
+		ScreenFrame? first = null,
+		int hint = 0)
 	{
 		if (!FrameStitcher.ValidateScrollShift(
 			previous,
@@ -1942,7 +1961,8 @@ public sealed class RegionSelectorForm : Form
 			ref fixedTop,
 			ref fixedBottom,
 			first ?? _first,
-			out string reason))
+			out string reason,
+			hint))
 		{
 			if (TraceAlignmentRejects)
 			{
@@ -1962,7 +1982,7 @@ public sealed class RegionSelectorForm : Form
 		ScreenFrame previous = _previous;
 		ScreenFrame? first = _first;
 		int cursor = _accumulator.Cursor;
-		int hint = _lastDh;
+		int hint = EffectiveAlignmentHint();
 		return await Task.Run(delegate
 		{
 			(ScreenFrame alignPrev, ScreenFrame alignNext, ScreenFrame? alignFirst, _, _) =
@@ -2020,14 +2040,15 @@ public sealed class RegionSelectorForm : Form
 				hint,
 				fixedTop,
 				fixedBottom,
-				alignFirst);
+				alignFirst,
+				hint);
 			if (hintedAlignment.Aligned)
 			{
 				return hintedAlignment;
 			}
 			FrameAlignment fastAlignment = dh == 0
 				? default
-				: ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst);
+				: ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, hint);
 			if (fastAlignment.Aligned && fastScore <= WheelFastTrustScore)
 			{
 				return fastAlignment;
@@ -2047,7 +2068,8 @@ public sealed class RegionSelectorForm : Form
 					visualDh,
 					visualTop,
 					visualBottom,
-					alignFirst);
+					alignFirst,
+					hint);
 				if (visualAlignment.Aligned)
 				{
 					return visualAlignment;
@@ -2069,7 +2091,8 @@ public sealed class RegionSelectorForm : Form
 					confirmedDh,
 					confirmedTop,
 					confirmedBottom,
-					alignFirst);
+					alignFirst,
+					hint);
 				if (confirmedAlignment.Aligned
 					&& (!fastAlignment.Aligned || confirmedScore <= fastScore + 0.5))
 				{
@@ -2083,7 +2106,7 @@ public sealed class RegionSelectorForm : Form
 		}
 		if (FrameStitcher.TryEstimateOffset(alignPrev, alignNext, out dh, out double _, out fixedTop, out fixedBottom, hint))
 		{
-			FrameAlignment hintedAlignment = ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst);
+			FrameAlignment hintedAlignment = ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, hint);
 			if (hintedAlignment.Aligned)
 			{
 				return hintedAlignment;
@@ -2092,7 +2115,7 @@ public sealed class RegionSelectorForm : Form
 		if (hint != 0
 			&& FrameStitcher.TryEstimateOffset(alignPrev, alignNext, out dh, out double _, out fixedTop, out fixedBottom, 0))
 		{
-			FrameAlignment visualAlignment = ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst);
+			FrameAlignment visualAlignment = ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, hint);
 			if (visualAlignment.Aligned)
 			{
 				return visualAlignment;
@@ -2101,7 +2124,7 @@ public sealed class RegionSelectorForm : Form
 		if (alignFirst != null
 			&& FrameStitcher.TryEstimateRelativeOffset(alignFirst, alignNext, cursor, out dh, out double _, out fixedTop, out fixedBottom))
 		{
-			return ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst);
+			return ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, hint);
 		}
 		return default;
 	}

@@ -144,6 +144,14 @@ internal class PillButton : Button
 			m.Result = new IntPtr(1);
 			return;
 		}
+		if (m.Msg == 0x0318 || m.Msg == 0x0317)
+		{
+			using Graphics graphics = Graphics.FromHdc(m.WParam);
+			using PaintEventArgs args = new PaintEventArgs(graphics, ClientRectangle);
+			OnPaint(args);
+			m.Result = IntPtr.Zero;
+			return;
+		}
 		base.WndProc(ref m);
 	}
 
