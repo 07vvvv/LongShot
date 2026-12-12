@@ -1913,15 +1913,18 @@ public sealed class RegionSelectorForm : Form
 		{
 			return new FrameAlignment(Aligned: true, Dh: 0, FixedTopRows: 0, FixedBottomRows: 0);
 		}
-		if (FrameStitcher.TryEstimateOffset(_previous, screenFrame, out int dh, out double _, out int fixedTop, out int fixedBottom, _lastDh))
-		{
-			return ValidateAlignment(_previous, screenFrame, dh, fixedTop, fixedBottom);
-		}
-		if (TryRealignToFirst(screenFrame, out dh, out fixedTop, out fixedBottom))
-		{
-			return ValidateAlignment(_previous, screenFrame, dh, fixedTop, fixedBottom);
-		}
-		return default;
+		(ScreenFrame alignPrev, ScreenFrame alignNext, ScreenFrame? alignFirst, _, _) =
+			FrameStitcher.PrepareAlignmentPair(_previous, screenFrame, _first, _lastDh);
+		FrameAlignment alignment = EstimateAlignmentCore(
+			alignPrev,
+			alignNext,
+			alignFirst,
+			_lastDh,
+			wheel: false,
+			_accumulator.Cursor);
+		return alignment.Aligned
+			? alignment
+			: TryAlignmentBands(alignPrev, alignNext, alignFirst, _lastDh, wheel: false, _accumulator.Cursor);
 	}
 
 	private FrameAlignment ValidateAlignment(
@@ -1929,7 +1932,8 @@ public sealed class RegionSelectorForm : Form
 		ScreenFrame current,
 		int dh,
 		int fixedTop,
-		int fixedBottom)
+		int fixedBottom,
+		ScreenFrame? first = null)
 	{
 		if (!FrameStitcher.ValidateScrollShift(
 			previous,
@@ -1937,7 +1941,7 @@ public sealed class RegionSelectorForm : Form
 			dh,
 			ref fixedTop,
 			ref fixedBottom,
-			_first,
+			first ?? _first,
 			out string reason))
 		{
 			if (TraceAlignmentRejects)
@@ -1961,75 +1965,180 @@ public sealed class RegionSelectorForm : Form
 		int hint = _lastDh;
 		return await Task.Run(delegate
 		{
-			int dh;
-			int fixedTop;
-			int fixedBottom;
-			if (hint != 0
-				&& FrameStitcher.TryEstimateOffsetForWheel(
-					previous,
-					screenFrame,
-					out dh,
-					out double fastScore,
-					out fixedTop,
-					out fixedBottom,
-					hint,
-					WheelFastSearchRange(hint)))
+			(ScreenFrame alignPrev, ScreenFrame alignNext, ScreenFrame? alignFirst, _, _) =
+				FrameStitcher.PrepareAlignmentPair(previous, screenFrame, first, hint);
+			FrameAlignment alignment = EstimateAlignmentCore(
+				alignPrev,
+				alignNext,
+				alignFirst,
+				hint,
+				wheel: true,
+				cursor);
+			FrameAlignment result = alignment.Aligned
+				? alignment
+				: TryAlignmentBands(alignPrev, alignNext, alignFirst, hint, wheel: true, cursor);
+			if (result.Aligned
+				&& Math.Abs(hint) >= screenFrame.Height * 3 / 4
+				&& Math.Abs(result.Dh) < screenFrame.Height / 4)
 			{
-				if (dh != 0)
+				if (TraceAlignmentRejects)
 				{
-					FrameAlignment hintedAlignment = ValidateAlignment(
-						previous,
-						screenFrame,
-						hint,
-						fixedTop,
-						fixedBottom);
-					if (hintedAlignment.Aligned)
-					{
-						return hintedAlignment;
-					}
-					FrameAlignment fastAlignment = ValidateAlignment(previous, screenFrame, dh, fixedTop, fixedBottom);
-					if (fastAlignment.Aligned && fastScore <= WheelFastTrustScore)
-					{
-						return fastAlignment;
-					}
-					if (FrameStitcher.TryEstimateOffset(
-						previous,
-						screenFrame,
-						out int confirmedDh,
-						out double confirmedScore,
-						out int confirmedTop,
-						out int confirmedBottom,
-						hint))
-					{
-						FrameAlignment confirmedAlignment = ValidateAlignment(
-							previous,
-							screenFrame,
-							confirmedDh,
-							confirmedTop,
-							confirmedBottom);
-						if (confirmedAlignment.Aligned
-							&& (!fastAlignment.Aligned || confirmedScore <= fastScore + 0.5))
-						{
-							return confirmedAlignment;
-						}
-					}
-					if (fastAlignment.Aligned)
-					{
-						return fastAlignment;
-					}
+					StartLog.Write($"拒绝跨度过大帧 hint={hint} dh={result.Dh}");
+				}
+				return default;
+			}
+			return result;
+		});
+	}
+
+	private FrameAlignment EstimateAlignmentCore(
+		ScreenFrame alignPrev,
+		ScreenFrame alignNext,
+		ScreenFrame? alignFirst,
+		int hint,
+		bool wheel,
+		int cursor)
+	{
+		int dh;
+		int fixedTop;
+		int fixedBottom;
+		if (wheel
+			&& hint != 0
+			&& FrameStitcher.TryEstimateOffsetForWheel(
+				alignPrev,
+				alignNext,
+				out dh,
+				out double fastScore,
+				out fixedTop,
+				out fixedBottom,
+				hint,
+				WheelFastSearchRange(hint)))
+		{
+			FrameAlignment hintedAlignment = ValidateAlignment(
+				alignPrev,
+				alignNext,
+				hint,
+				fixedTop,
+				fixedBottom,
+				alignFirst);
+			if (hintedAlignment.Aligned)
+			{
+				return hintedAlignment;
+			}
+			FrameAlignment fastAlignment = dh == 0
+				? default
+				: ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst);
+			if (fastAlignment.Aligned && fastScore <= WheelFastTrustScore)
+			{
+				return fastAlignment;
+			}
+			if (FrameStitcher.TryEstimateOffset(
+				alignPrev,
+				alignNext,
+				out int visualDh,
+				out double visualScore,
+				out int visualTop,
+				out int visualBottom,
+				0))
+			{
+				FrameAlignment visualAlignment = ValidateAlignment(
+					alignPrev,
+					alignNext,
+					visualDh,
+					visualTop,
+					visualBottom,
+					alignFirst);
+				if (visualAlignment.Aligned)
+				{
+					return visualAlignment;
 				}
 			}
-			if (FrameStitcher.TryEstimateOffset(previous, screenFrame, out dh, out double _, out fixedTop, out fixedBottom, hint))
+			if (dh != 0
+				&& FrameStitcher.TryEstimateOffset(
+					alignPrev,
+					alignNext,
+					out int confirmedDh,
+					out double confirmedScore,
+					out int confirmedTop,
+					out int confirmedBottom,
+					hint))
 			{
-				return ValidateAlignment(previous, screenFrame, dh, fixedTop, fixedBottom);
+				FrameAlignment confirmedAlignment = ValidateAlignment(
+					alignPrev,
+					alignNext,
+					confirmedDh,
+					confirmedTop,
+					confirmedBottom,
+					alignFirst);
+				if (confirmedAlignment.Aligned
+					&& (!fastAlignment.Aligned || confirmedScore <= fastScore + 0.5))
+				{
+					return confirmedAlignment;
+				}
 			}
-			if (first != null
-				&& FrameStitcher.TryEstimateRelativeOffset(first, screenFrame, cursor, out dh, out double _, out fixedTop, out fixedBottom))
+			if (fastAlignment.Aligned)
 			{
-				return ValidateAlignment(previous, screenFrame, dh, fixedTop, fixedBottom);
+				return fastAlignment;
 			}
-			return default;
-		});
+		}
+		if (FrameStitcher.TryEstimateOffset(alignPrev, alignNext, out dh, out double _, out fixedTop, out fixedBottom, hint))
+		{
+			FrameAlignment hintedAlignment = ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst);
+			if (hintedAlignment.Aligned)
+			{
+				return hintedAlignment;
+			}
+		}
+		if (hint != 0
+			&& FrameStitcher.TryEstimateOffset(alignPrev, alignNext, out dh, out double _, out fixedTop, out fixedBottom, 0))
+		{
+			FrameAlignment visualAlignment = ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst);
+			if (visualAlignment.Aligned)
+			{
+				return visualAlignment;
+			}
+		}
+		if (alignFirst != null
+			&& FrameStitcher.TryEstimateRelativeOffset(alignFirst, alignNext, cursor, out dh, out double _, out fixedTop, out fixedBottom))
+		{
+			return ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst);
+		}
+		return default;
+	}
+
+	private FrameAlignment TryAlignmentBands(
+		ScreenFrame alignPrev,
+		ScreenFrame alignNext,
+		ScreenFrame? alignFirst,
+		int hint,
+		bool wheel,
+		int cursor)
+	{
+		int width = Math.Min(alignPrev.Width, alignNext.Width);
+		foreach ((double leftFraction, double rightFraction) in FrameStitcher.CenterBands)
+		{
+			int left = (int)Math.Round(width * leftFraction);
+			int right = (int)Math.Round(width * rightFraction);
+			if (right - left < 360)
+			{
+				continue;
+			}
+			ScreenFrame bandPrev = FrameStitcher.CropColumns(alignPrev, left, right);
+			ScreenFrame bandNext = FrameStitcher.CropColumns(alignNext, left, right);
+			ScreenFrame? bandFirst = alignFirst == null
+				? null
+				: FrameStitcher.CropColumns(alignFirst, left, right);
+			FrameAlignment alignment = EstimateAlignmentCore(bandPrev, bandNext, bandFirst, hint, wheel, cursor);
+			if (alignment.Aligned)
+			{
+				if (TraceAlignmentRejects)
+				{
+					StartLog.Write($"中心列带 {left}..{right} 对齐 dh={alignment.Dh}");
+				}
+				return alignment;
+			}
+		}
+		return default;
 	}
 
 	private static int WheelFastSearchRange(int hint)

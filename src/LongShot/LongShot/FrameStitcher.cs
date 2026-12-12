@@ -70,6 +70,259 @@ public static class FrameStitcher
 		return Math.Max(24, h / 8);
 	}
 
+	internal static (ScreenFrame Prev, ScreenFrame Next, ScreenFrame? First, int Left, int Right) PrepareAlignmentPair(
+		ScreenFrame prev,
+		ScreenFrame next,
+		ScreenFrame? first,
+		int hint)
+	{
+		int width = Math.Min(prev.Width, next.Width);
+		int height = Math.Min(prev.Height, next.Height);
+		if (width < 320 || height < 160
+			|| prev.Gray.Length < width * height
+			|| next.Gray.Length < width * height)
+		{
+			return (prev, next, first, 0, width);
+		}
+		int direction = hint;
+		if (Math.Abs(direction) < 12 || Math.Abs(direction) > height - MinOverlapFor(height) - 1)
+		{
+			direction = EstimateColumnShift(prev.Gray, next.Gray, width, height);
+		}
+		int shift = Math.Abs(direction);
+		if (shift < 12)
+		{
+			return (prev, next, first, 0, width);
+		}
+		int overlap = height - shift;
+		int prevStart = direction >= 0 ? shift : 0;
+		int nextStart = direction >= 0 ? 0 : shift;
+		double[] columnDiff = new double[width];
+		int rowStep = Math.Max(2, overlap / 240);
+		for (int row = 0; row < overlap; row += rowStep)
+		{
+			int prevRow = (prevStart + row) * width;
+			int nextRow = (nextStart + row) * width;
+			for (int column = 0; column < width; column++)
+			{
+				columnDiff[column] += Math.Abs(prev.Gray[prevRow + column] - next.Gray[nextRow + column]);
+			}
+		}
+		int samples = Math.Max(1, (overlap + rowStep - 1) / rowStep);
+		double[] smoothed = new double[width];
+		const int SmoothRadius = 8;
+		for (int column = 0; column < width; column++)
+		{
+			int from = Math.Max(0, column - SmoothRadius);
+			int to = Math.Min(width - 1, column + SmoothRadius);
+			double sum = 0.0;
+			for (int inner = from; inner <= to; inner++)
+			{
+				sum += columnDiff[inner];
+			}
+			smoothed[column] = sum / (to - from + 1) / samples;
+		}
+		const double StaticThreshold = 5.0;
+		const int GapTolerance = 56;
+		int bestLeft = 0;
+		int bestRight = 0;
+		int index = 0;
+		while (index < width)
+		{
+			while (index < width && smoothed[index] > StaticThreshold)
+			{
+				index++;
+			}
+			int start = index;
+			int end = index;
+			int lastContent = index;
+			while (index < width)
+			{
+				if (smoothed[index] <= StaticThreshold)
+				{
+					lastContent = index;
+					index++;
+					continue;
+				}
+				int gapEnd = index;
+				while (gapEnd < width && smoothed[gapEnd] > StaticThreshold)
+				{
+					gapEnd++;
+				}
+				if (gapEnd - index > GapTolerance || gapEnd >= width)
+				{
+					break;
+				}
+				index = gapEnd;
+			}
+			end = lastContent + 1;
+			if (end > start && end - start > bestRight - bestLeft)
+			{
+				bestLeft = start;
+				bestRight = end;
+			}
+			if (index == start)
+			{
+				index++;
+			}
+		}
+		int minimumWidth = Math.Max(320, width * 45 / 100);
+		if (bestRight - bestLeft < minimumWidth
+			|| (bestLeft <= 8 && bestRight >= width - 8))
+		{
+			return (prev, next, first, 0, width);
+		}
+		ScreenFrame neutralPrev = NeutralizeColumns(prev, width, height, bestLeft, bestRight);
+		ScreenFrame neutralNext = NeutralizeColumns(next, width, height, bestLeft, bestRight);
+		ScreenFrame? neutralFirst = first == null
+			? null
+			: NeutralizeColumns(first, Math.Min(first.Width, width), Math.Min(first.Height, height), bestLeft, bestRight);
+		if (TraceEnabled)
+		{
+			Console.WriteLine($"TRACE alignment columns {bestLeft}..{bestRight} shift={shift} width={width}");
+		}
+		return (neutralPrev, neutralNext, neutralFirst, bestLeft, bestRight);
+	}
+
+	private static ScreenFrame NeutralizeColumns(ScreenFrame frame, int width, int height, int left, int right)
+	{
+		byte[] gray = new byte[frame.Gray.Length];
+		Array.Copy(frame.Gray, gray, frame.Gray.Length);
+		for (int row = 0; row < height; row++)
+		{
+			int offset = row * frame.Width;
+			for (int column = 0; column < left && column < frame.Width; column++)
+			{
+				gray[offset + column] = 127;
+			}
+			for (int column = right; column < frame.Width; column++)
+			{
+				gray[offset + column] = 127;
+			}
+		}
+		return new ScreenFrame
+		{
+			Width = frame.Width,
+			Height = frame.Height,
+			Pixels = frame.Pixels,
+			Gray = gray
+		};
+	}
+
+	internal static ScreenFrame CropColumns(ScreenFrame frame, int left, int right)
+	{
+		left = Math.Clamp(left, 0, frame.Width);
+		right = Math.Clamp(right, left, frame.Width);
+		int width = right - left;
+		if (width <= 0 || width == frame.Width)
+		{
+			return frame;
+		}
+		byte[] gray = new byte[width * frame.Height];
+		for (int row = 0; row < frame.Height; row++)
+		{
+			Array.Copy(frame.Gray, row * frame.Width + left, gray, row * width, width);
+		}
+		return new ScreenFrame
+		{
+			Width = width,
+			Height = frame.Height,
+			Pixels = Array.Empty<int>(),
+			Gray = gray
+		};
+	}
+
+	internal static readonly (double Left, double Right)[] CenterBands =
+	{
+		(0.16, 0.84),
+		(0.20, 0.76),
+		(0.24, 0.70),
+		(0.28, 0.72),
+		(0.30, 0.68)
+	};
+
+	private static int EstimateColumnShift(byte[] prev, byte[] next, int width, int height)
+	{
+		int columnStep = width > 768 ? 6 : 3;
+		double[] prevMeans = new double[height];
+		double[] nextMeans = new double[height];
+		for (int row = 0; row < height; row++)
+		{
+			int offset = row * width;
+			long prevSum = 0L;
+			long nextSum = 0L;
+			int samples = 0;
+			for (int column = 0; column < width; column += columnStep)
+			{
+				prevSum += prev[offset + column];
+				nextSum += next[offset + column];
+				samples++;
+			}
+			prevMeans[row] = prevSum / (double)samples;
+			nextMeans[row] = nextSum / (double)samples;
+		}
+		int maximumShift = height - MinOverlapFor(height) - 1;
+		int rowStep = Math.Max(2, height / 260);
+		double bestScore = double.MaxValue;
+		int bestShift = 0;
+		for (int shift = 8; shift <= maximumShift; shift += 4)
+		{
+			double downScore = ProfileScore(prevMeans, nextMeans, height, shift, rowStep);
+			if (downScore < bestScore)
+			{
+				bestScore = downScore;
+				bestShift = shift;
+			}
+			double upScore = ProfileScore(prevMeans, nextMeans, height, -shift, rowStep);
+			if (upScore < bestScore)
+			{
+				bestScore = upScore;
+				bestShift = -shift;
+			}
+		}
+		if (bestShift == 0)
+		{
+			return 0;
+		}
+		int magnitude = Math.Abs(bestShift);
+		for (int shift = Math.Max(8, magnitude - 4); shift <= Math.Min(maximumShift, magnitude + 4); shift++)
+		{
+			double downScore = ProfileScore(prevMeans, nextMeans, height, shift, 1);
+			if (downScore < bestScore)
+			{
+				bestScore = downScore;
+				bestShift = shift;
+			}
+			double upScore = ProfileScore(prevMeans, nextMeans, height, -shift, 1);
+			if (upScore < bestScore)
+			{
+				bestScore = upScore;
+				bestShift = -shift;
+			}
+		}
+		return bestShift;
+	}
+
+	private static double ProfileScore(double[] prevMeans, double[] nextMeans, int height, int shift, int rowStep)
+	{
+		int magnitude = Math.Abs(shift);
+		int overlap = height - magnitude;
+		if (overlap < MinOverlapFor(height))
+		{
+			return double.MaxValue;
+		}
+		int prevStart = shift >= 0 ? magnitude : 0;
+		int nextStart = shift >= 0 ? 0 : magnitude;
+		double sum = 0.0;
+		int samples = 0;
+		for (int row = 0; row < overlap; row += rowStep)
+		{
+			sum += Math.Abs(prevMeans[prevStart + row] - nextMeans[nextStart + row]);
+			samples++;
+		}
+		return samples > 0 ? sum / samples : double.MaxValue;
+	}
+
 	internal static bool ValidateScrollShift(
 		ScreenFrame prev,
 		ScreenFrame next,
@@ -101,7 +354,8 @@ public static class FrameStitcher
 			&& first != null
 			&& !EdgeBandMatches(first, next, width, height, fixedBottomRows, top: false))
 		{
-			fixedBottomRows = 0;
+			reason = "底部未刷新";
+			return false;
 		}
 		int maximumInsets = height - MinOverlapFor(height);
 		fixedTopRows = Math.Clamp(fixedTopRows, 0, maximumInsets);
@@ -124,13 +378,15 @@ public static class FrameStitcher
 			prevStructured[row] = RowHasStructure(prev.Gray, width, row, 4);
 			nextStructured[row] = RowHasStructure(next.Gray, width, row, 4);
 		}
-		int seamRows = Math.Min(32, overlap);
-		int seamStart = dh > 0 ? overlap - seamRows : 0;
+		int seamStep = Math.Max(1, overlap / 90);
 		int evidenced = 0;
+		int structuredSeamRows = 0;
+		int seamFixedRows = 0;
+		int seamGoodRows = 0;
 		double seamShiftSum = 0;
 		double seamZeroSum = 0;
 		int seamBadRows = 0;
-		for (int row = seamStart; row < seamStart + seamRows; row++)
+		for (int row = 0; row < overlap; row += seamStep)
 		{
 			int prevRow = prevStart + row;
 			int nextRow = nextStart + row;
@@ -161,28 +417,106 @@ public static class FrameStitcher
 				continue;
 			}
 			double rowShift = shiftTotal / (double)samples;
+			double rowZero = zeroTotal / (double)zeroSamples;
+			structuredSeamRows++;
+			if (rowZero <= 3.0)
+			{
+				seamFixedRows++;
+				continue;
+			}
 			seamShiftSum += rowShift;
-			seamZeroSum += zeroTotal / (double)zeroSamples;
+			seamZeroSum += rowZero;
 			if (rowShift > 12.0)
 			{
 				seamBadRows++;
 			}
+			else if (rowShift <= 8.0)
+			{
+				seamGoodRows++;
+			}
 			evidenced++;
 		}
-		if (evidenced >= 6)
+		if (structuredSeamRows >= 6 && seamFixedRows >= structuredSeamRows - 1 && seamShiftSum < 0.5)
+		{
+			reason = "接缝未刷新（画面未变化）";
+			return false;
+		}
+		if (evidenced >= 4)
 		{
 			double seamShift = seamShiftSum / evidenced;
 			double seamZero = seamZeroSum / evidenced;
 			double seamBadFraction = seamBadRows / (double)evidenced;
-			if (seamZero <= 0.75 && seamShift >= 2.5)
+			int minimumGoodRows = Math.Max(3, evidenced / 5);
+			int maximumBadRows = Math.Max(4, (evidenced * 3) / 5);
+			if (seamZero <= 0.75 && seamShift >= 2.5 && seamGoodRows < minimumGoodRows)
 			{
 				reason = $"接缝未刷新 shift={seamShift:F1}";
 				return false;
 			}
-			if (seamShift >= 20.0 || (seamShift >= 14.0 && seamBadFraction >= 0.9))
+			if (seamBadRows >= maximumBadRows && seamGoodRows < minimumGoodRows)
+			{
+				reason = $"接缝错位 shift={seamShift:F1} bad={seamBadFraction:F2} good={seamGoodRows}/{evidenced}";
+				return false;
+			}
+			if (seamShift >= 28.0 && seamBadRows >= (evidenced * 3) / 4)
 			{
 				reason = $"接缝错位 shift={seamShift:F1} bad={seamBadFraction:F2}";
 				return false;
+			}
+		}
+		if (dh > 0 && overlap >= 60)
+		{
+			int edgeRows = Math.Min(40, overlap / 2);
+			int nextEdgeStart = nextStart + overlap - edgeRows;
+			int prevEdgeStart = prevStart + overlap - edgeRows;
+			double edgeZero = EdgeSad(prev.Gray, next.Gray, width, prevEdgeStart, nextEdgeStart, edgeRows);
+			if (edgeZero >= 10.0)
+			{
+				int windowRows = Math.Min(160, overlap);
+				int nextWindowStart = nextStart + overlap - windowRows;
+				int prevWindowStart = prevStart + overlap - windowRows;
+				int bestRun = 0;
+				int bestOffset = 0;
+				for (int offset = -64; offset <= 64; offset += 2)
+				{
+					if (offset == 0)
+					{
+						continue;
+					}
+					int candidatePrev = prevWindowStart + offset;
+					if (candidatePrev < contentTop)
+					{
+						continue;
+					}
+					int availableRows = Math.Min(windowRows, contentBottom - candidatePrev);
+					if (availableRows < 40)
+					{
+						continue;
+					}
+					int run = 0;
+					for (int row = 0; row < availableRows; row++)
+					{
+						double sad = EdgeSad(prev.Gray, next.Gray, width, candidatePrev + row, nextWindowStart + row, 1);
+						if (sad <= 5.0)
+						{
+							run++;
+							if (run > bestRun)
+							{
+								bestRun = run;
+								bestOffset = offset;
+							}
+						}
+						else
+						{
+							run = 0;
+						}
+					}
+				}
+				if (bestRun >= 40 && Math.Abs(bestOffset) >= 4)
+				{
+					reason = $"底部错位 offset={bestOffset} run={bestRun}";
+					return false;
+				}
 			}
 		}
 		if (AppendBlockRepeatsPrevious(
@@ -200,6 +534,23 @@ public static class FrameStitcher
 			return false;
 		}
 		return true;
+	}
+
+	private static double EdgeSad(byte[] prev, byte[] next, int width, int prevStart, int nextStart, int rows)
+	{
+		long total = 0L;
+		int samples = 0;
+		for (int row = 0; row < rows; row++)
+		{
+			int prevOffset = (prevStart + row) * width;
+			int nextOffset = (nextStart + row) * width;
+			for (int column = 0; column < width; column += 4)
+			{
+				total += Math.Abs(prev[prevOffset + column] - next[nextOffset + column]);
+				samples++;
+			}
+		}
+		return samples > 0 ? total / (double)samples : double.MaxValue;
 	}
 
 	private static bool AppendBlockRepeatsPrevious(
