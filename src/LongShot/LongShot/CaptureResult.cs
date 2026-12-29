@@ -6,7 +6,8 @@ public enum CaptureResultStatus
 {
 	Completed,
 	Cancelled,
-	Failed
+	Failed,
+	Partial
 }
 
 public sealed record CaptureResult(

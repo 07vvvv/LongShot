@@ -78,6 +78,13 @@ internal static class UiShotRunner
 			Application.DoEvents();
 			form.PerformLayout();
 			SaveForm(form, "ui-tab-0-return.png");
+			using (var dialog = new FixedRegionDialog(new AppSettings { FixedTop = 69, FixedBottom = 240 }))
+			{
+				PrepareOffscreen(dialog);
+				VerifyNoForegroundHijack();
+				SaveForm(dialog, "ui-fixed.png");
+				dialog.Hide();
+			}
 			int doneClicks = 0;
 			int cancelClicks = 0;
 			using CaptureHud captureHud = new CaptureHud(

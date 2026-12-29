@@ -48,13 +48,13 @@ internal static class CaptureStorage
 		return Path.GetTempPath();
 	}
 
-	public static string Save(Bitmap bitmap, AppSettings settings, DateTime? now = null, string? explicitFolder = null)
+	public static string Save(Bitmap bitmap, AppSettings settings, DateTime? now = null, string? explicitFolder = null, bool partial = false)
 	{
 		string folder = explicitFolder ?? ResolveOutputFolder(settings, out _);
 		string prefix = string.IsNullOrWhiteSpace(settings.FileNamePrefix) ? "longshot" : settings.FileNamePrefix;
 		string extension = settings.ImageFormat == ImageFileFormat.Jpeg ? ".jpg" : ".png";
 		string stamp = (now ?? DateTime.Now).ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
-		string stem = prefix + "_" + stamp;
+		string stem = prefix + "_" + stamp + (partial ? "_部分" : "");
 		string path = UniquePath(folder, stem, extension);
 		string tempPath = path + "." + Environment.ProcessId + "." + Guid.NewGuid().ToString("N") + ".tmp";
 		try

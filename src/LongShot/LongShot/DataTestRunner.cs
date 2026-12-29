@@ -217,6 +217,48 @@ internal static class DataTestRunner
 			}
 
 			total++;
+			AppSettings legacyPixels = new AppSettings
+			{
+				SchemaVersion = 2,
+				MaxPixels = 30000000
+			};
+			legacyPixels.Normalize();
+			bool pixelsMigrated = legacyPixels.MaxPixels == 60000000;
+			Report("旧版 30MP 默认值迁移到 60MP", pixelsMigrated);
+			if (pixelsMigrated)
+			{
+				passed++;
+			}
+
+			total++;
+			AppSettings customPixels = new AppSettings
+			{
+				SchemaVersion = 2,
+				MaxPixels = 45000000
+			};
+			customPixels.Normalize();
+			bool customKept = customPixels.MaxPixels == 45000000;
+			Report("用户自定义像素上限保持不变", customKept);
+			if (customKept)
+			{
+				passed++;
+			}
+
+			total++;
+			AppSettings newSchemaPixels = new AppSettings
+			{
+				SchemaVersion = AppSettings.CurrentSchemaVersion,
+				MaxPixels = 30000000
+			};
+			newSchemaPixels.Normalize();
+			bool deliberateKept = newSchemaPixels.MaxPixels == 30000000;
+			Report("新版设置中主动选择的 30MP 不再迁移", deliberateKept);
+			if (deliberateKept)
+			{
+				passed++;
+			}
+
+			total++;
 			string? requestedPath = null;
 			SystemFileOpener.TestOverride = path =>
 			{

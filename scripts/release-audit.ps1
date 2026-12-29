@@ -1,7 +1,8 @@
 param(
     [string]$Version = "",
-    [string]$PreviousVersion = "1.4.18",
-    [string]$PreviousExeSha256 = "497938EA305E6209A781E1111AF5368BC55AF4F00C36E4B6ACE7FA9C6B969A3E"
+    [switch]$BeforeInstall,
+    [string]$PreviousVersion = "1.4.56",
+    [string]$PreviousExeSha256 = "D9EB84B41385D2E5DE12A367F0D9A7E146FD0A367AF42F8DDCC8BC7ECC2280B3"
 )
 
 $ErrorActionPreference = "Stop"
@@ -172,7 +173,12 @@ $publishedHash = $null
 if ((Test-Path -LiteralPath $publishedExe -PathType Leaf) -and (Test-Path -LiteralPath $desktop -PathType Leaf)) {
     $publishedHash = (Get-FileHash -LiteralPath $publishedExe -Algorithm SHA256).Hash
     $desktopHash = (Get-FileHash -LiteralPath $desktop -Algorithm SHA256).Hash
-    Check ($publishedHash -eq $desktopHash) "Desktop EXE matches published EXE hash"
+    if ($BeforeInstall) {
+        Check ($PreviousExeSha256 -eq $desktopHash) "Pre-install desktop EXE matches the frozen previous version"
+    }
+    else {
+        Check ($publishedHash -eq $desktopHash) "Desktop EXE matches published EXE hash"
+    }
 
     $versionInfo = (Get-Item -LiteralPath $publishedExe).VersionInfo
     Check ($versionInfo.FileVersion -eq "$Version.0") "Published EXE file version matches $Version"

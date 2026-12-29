@@ -27,3 +27,11 @@ pathtest.png
 *.zip
 *.sha256
 LongShot-v*/
+
+# Local capture and verification data
+artifacts/
+frames.bin
+/validation/
+/验证报告-*.md
+/FIX-REPORT-*.md
+/LongShot_*_*.md

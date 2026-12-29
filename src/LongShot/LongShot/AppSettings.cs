@@ -13,7 +13,7 @@ public enum ImageFileFormat
 
 public sealed class AppSettings
 {
-	public const int CurrentSchemaVersion = 2;
+	public const int CurrentSchemaVersion = 3;
 
 	internal static bool ForceClassicMode { get; set; }
 
@@ -35,7 +35,7 @@ public sealed class AppSettings
 
 	public int JpegQuality { get; set; } = 90;
 
-	public int MaxPixels { get; set; } = 20000000;
+	public int MaxPixels { get; set; } = 60000000;
 
 	public bool TrimFixedBars { get; set; } = true;
 
@@ -49,6 +49,16 @@ public sealed class AppSettings
 
 	public bool ShowTrayNotifications { get; set; } = true;
 
+	// 手动指定固定区域（像素）。自动识别不可靠时，用户可把侧栏/标题栏/输入框的
+	// 宽高填进来，直接跳过自动检测。0 表示自动。
+	public int FixedLeft { get; set; }
+
+	public int FixedRight { get; set; }
+
+	public int FixedTop { get; set; }
+
+	public int FixedBottom { get; set; }
+
 	public AppSettings Clone()
 	{
 		return (AppSettings)MemberwiseClone();
@@ -56,6 +66,12 @@ public sealed class AppSettings
 
 	public void Normalize()
 	{
+		if (SchemaVersion < 3 && MaxPixels == 30000000)
+		{
+			// 旧默认 30 MP 对 1440 宽页面只能截约 2 万行；迁移到 60 MP，
+			// 用户若主动设置过其它值则保持不变。
+			MaxPixels = 60000000;
+		}
 		if (SchemaVersion < CurrentSchemaVersion)
 		{
 			AutoOpen = true;
@@ -77,6 +93,10 @@ public sealed class AppSettings
 		JpegQuality = Math.Clamp(JpegQuality, 50, 100);
 		MaxPixels = Math.Clamp(MaxPixels, 1000000, 100000000);
 		CompatibilityIntervalMs = Math.Clamp(CompatibilityIntervalMs, 80, 1000);
+		FixedLeft = Math.Clamp(FixedLeft, 0, 4000);
+		FixedRight = Math.Clamp(FixedRight, 0, 4000);
+		FixedTop = Math.Clamp(FixedTop, 0, 4000);
+		FixedBottom = Math.Clamp(FixedBottom, 0, 4000);
 	}
 
 	public void ApplyClassicMode()
@@ -87,13 +107,17 @@ public sealed class AppSettings
 		FileNamePrefix = "longshot";
 		ImageFormat = ImageFileFormat.Png;
 		JpegQuality = 90;
-		MaxPixels = 30000000;
+		MaxPixels = 60000000;
 		TrimFixedBars = false;
 		AdaptiveCapture = false;
 		CompatibilityIntervalMs = 200;
 		ExcludeHudFromCapture = false;
 		CloseToTray = false;
 		ShowTrayNotifications = false;
+		FixedLeft = 0;
+		FixedRight = 0;
+		FixedTop = 0;
+		FixedBottom = 0;
 	}
 
 	public static AppSettings Load()

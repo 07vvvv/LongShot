@@ -16,12 +16,12 @@
 
 ## Download
 
-Open the repository's **Releases** page and download:
+Open the [v1.4.57 release](https://github.com/07vvvv/LongShot/releases/tag/v1.4.57) to download the standalone EXE or these files.
 
-- `LongShot-v1.4.6-win-x64.zip`
-- `LongShot-v1.4.6-win-x64.zip.sha256`
+- `LongShot-v1.4.57-win-x64.zip`
+- `LongShot-v1.4.57-win-x64.zip.sha256`
 
-Unzip and run `LongShot.exe`. No .NET runtime is required. The first launch enables `Ctrl+Alt+L` by default.
+Exit any earlier version from the system tray before upgrading. Unzip and run `LongShot.exe`. No .NET runtime is required. The first launch enables `Ctrl+Alt+L` by default.
 
 > The EXE is not code-signed, so Windows SmartScreen may warn about an unknown publisher. Continue only if you trust the source.
 
@@ -43,11 +43,17 @@ Scrolling up and down is supported; scrolling back over content already captured
 Even if the hotkey is unset or taken by another app, captures can still be started from the settings window or tray menu.
 A click-through range guide is shown just outside the selection while scrolling, so the capture boundary stays visible; the guide is outside the capture area and never appears in the long image.
 
+## Scrolling with a fixed sidebar and input area
+
+Version 1.4.57 checks the moving text separately from the sidebar, floating controls and input area. It uses text visible through faint shadows when a narrow capture crosses a blank part of a conversation. To recover after a large jump, scroll back slowly until some previously captured text is visible, then continue.
+
+The **Advanced** page and tray menu offer fixed-area settings. Zero enables automatic detection for each edge. When keeping fixed panels, a full-height sidebar appears once at the original screen position.
+
 ## Features
 
 | Feature | Description |
 | --- | --- |
-| **Complete or fail** | LongShot fails explicitly if initialization fails, the mouse hook is unavailable, capture keeps failing, alignment stays unresolved, capture geometry changes, or the size limit is reached. If the page keeps animating, it preserves the confirmed continuous content and reports a warning. |
+| **Partial output** | If alignment is lost, you can save the verified rows or cancel. Check files marked `_部分` for missing content. |
 | **Fast scrolling** | Real wheel input goes straight to the page, so scrolling speed matches the mouse wheel. Capture, alignment, and stitching continue in the background. A fixed frame-buffer pool avoids large per-frame allocations and GC stalls; the capture loop also has a hard timeout and cannot wait forever on persistent animation. |
 | **Memory preflight** | Before capture, LongShot estimates both the multi-frame capture buffers and the maximum long-image output, so low memory is reported early instead of failing during export. |
 | **Steam / CEF** | Native wheel input passes through to the page under the selection, and focus is returned to the target window when capture starts, covering Steam/CEF clients without cross-integrity posting to CEF child windows. |
@@ -106,7 +112,7 @@ Run the background-only regression suite:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\background-regression.ps1
 ```
 
-It covers stitching, the stress matrix, data/export, headless capture, UI smoke tests, startup timing, and offscreen UI screenshots. `--headlesscapturetest` creates no windows, reads no screen pixels, moves no pointer, and compares successful output pixel by pixel, including frame decoding, long fast bursts, native wheel following, native wheel pass-through, persistent-animation timeout, repeated capture failure, native frame-buffer reuse, reverse scrolling, and “finish immediately after a fast burst”; the current suites pass `18/18` headless captures and `17/17` data/export checks. The offscreen UI regression also clicks the HUD Finish button, verifies button bounds at high DPI, and checks that the range guide renders offscreen. Real user settings, hotkeys, logs, and image output remain unchanged before and after the suite.
+It covers stitching, the stress matrix, data/export, headless capture, UI smoke tests, startup timing, and offscreen UI screenshots. `--headlesscapturetest` creates no windows, reads no screen pixels, moves no pointer, and compares successful output pixel by pixel, including frame decoding, long fast bursts, native wheel following, native wheel pass-through, persistent-animation timeout, repeated capture failure, native frame-buffer reuse, reverse scrolling, and finishing immediately after a fast burst, shaded whitespace and a tooltip crossing a sidebar divider. The offscreen UI regression also clicks the HUD Finish button, verifies button bounds at high DPI, and checks that the range guide renders offscreen. Real user settings, hotkeys, logs, and image output remain unchanged before and after the suite.
 
 Run the release gate before publishing:
 
@@ -125,10 +131,10 @@ LongShot.exe --overlaytest
 
 ## Publish to GitHub
 
-The repository includes a release helper:
+Review the working tree before running the release helper. The default tag comes from the project version.
 
 ```text
-upload-to-github.cmd 07vvvv/LongShot v1.4.6
+upload-to-github.cmd 07vvvv/LongShot
 ```
 
 It builds, creates a ZIP containing only the EXE plus a SHA-256 file, commits source, pushes, and creates or updates the Release. `bin`, `obj`, `dist`, ZIP files, and logs are excluded by `.gitignore`.
@@ -137,6 +143,6 @@ It builds, creates a ZIP containing only the EXE plus a SHA-256 file, commits so
 
 - Strictly periodic, fully animated, or otherwise ambiguous content can make the scroll displacement mathematically impossible to identify. LongShot fails explicitly instead of guessing.
 - Video, ads, or persistent animation may prevent reliable alignment. LongShot preserves the confirmed continuous content with a warning when possible, and fails when continuity cannot be confirmed.
-- Reaching the configured pixel limit fails immediately without saving a partial image. Raise the limit, reduce the selection, or capture in segments.
+- At the configured pixel limit, LongShot preserves the confirmed portion and warns that the output is incomplete. Raise the limit, reduce the selection, or capture in segments.
 
 Release notes are available under **Releases**. Signing status is documented in `SIGNING.md`.

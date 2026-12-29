@@ -141,9 +141,12 @@ public static class ScreenGrabber
 
 	public static void ValidateSize(Rectangle rect, long maxPixels)
 	{
+		if (rect.Width <= 0 || rect.Height <= 0)
+			throw new ArgumentException("选区为空", nameof(rect));
 		ValidatePixelLimit(rect, maxPixels);
 		long pixels = (long)rect.Width * (long)rect.Height;
-		long effectiveMaxPixels = Math.Max(1000000L, maxPixels);
+		// 窄选区即使拼到最大行数，实际像素数也可能远小于用户设置的上限。
+		long effectiveMaxPixels = Math.Min(Math.Max(1000000L, maxPixels), (long)rect.Width * ScrollAccumulator.MaxRowsHardLimit);
 		long estimatedBytes = pixels * 24L + effectiveMaxPixels * 8L;
 		long availableBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
 		if (availableBytes > 0)

@@ -1,4 +1,6 @@
 using System;
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -60,6 +62,54 @@ internal static class SingleInstance
 			{
 			}
 			Thread.Sleep(100);
+		}
+		return false;
+	}
+
+	// 单实例名是全局的：旧版本还驻留托盘时，双击新版本只会激活旧进程，
+	// 用户会以为「更新没生效」。这里判断是否有其他路径的 LongShot 在运行。
+	public static bool HasOlderInstance()
+	{
+		try
+		{
+			using Process current = Process.GetCurrentProcess();
+			string? currentPath = Environment.ProcessPath;
+			DateTime? exeWriteTime = null;
+			if (!string.IsNullOrEmpty(currentPath) && File.Exists(currentPath))
+			{
+				exeWriteTime = File.GetLastWriteTimeUtc(currentPath);
+			}
+			foreach (Process process in Process.GetProcessesByName(current.ProcessName))
+			{
+				try
+				{
+					if (process.Id == current.Id)
+					{
+						continue;
+					}
+					string? path = process.MainModule?.FileName;
+					bool differentPath = !string.IsNullOrEmpty(path)
+						&& !string.IsNullOrEmpty(currentPath)
+						&& !string.Equals(path, currentPath, StringComparison.OrdinalIgnoreCase);
+					// 同路径也要判断：exe 已被替换，但旧进程仍在跑旧代码。
+					bool olderThanExe = exeWriteTime.HasValue
+						&& process.StartTime.ToUniversalTime() < exeWriteTime.Value.AddSeconds(-1);
+					if (differentPath || olderThanExe)
+					{
+						return true;
+					}
+				}
+				catch
+				{
+				}
+				finally
+				{
+					process.Dispose();
+				}
+			}
+		}
+		catch
+		{
 		}
 		return false;
 	}

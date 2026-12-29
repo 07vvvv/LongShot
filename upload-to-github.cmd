@@ -7,7 +7,7 @@ cd /d "%~dp0"
 set "REPO=%~1"
 set "TAG=%~2"
 if "%REPO%"=="" set "REPO=07vvvv/LongShot"
-if "%TAG%"=="" set "TAG=v1.4.3"
+rem Without an explicit tag, the PowerShell helper uses the project version.
 
 echo Repo: %REPO%    Tag: %TAG%
 echo.

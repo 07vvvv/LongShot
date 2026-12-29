@@ -50,6 +50,26 @@ public static class FrameStitcher
 
 	private const double StableFixedEdgeRatio = 0.25;
 
+	// 真实页面里固定侧栏可能因光标、悬停、时间标签有 1～3 像素的细微变化，
+	// 阈值过严会导致识别失败，侧栏被逐帧重复拼接。
+	private const double FixedColumnDifferenceCeiling = 4.0;
+
+	private const double FixedColumnMotionFloor = 8.0;
+
+	// 固定列内常有光标、悬停高亮、时间标签等小幅动画：平均差会被少量大幅变化拉高，
+	// 因此同时统计「变化像素比例」。只要绝大多数像素保持不变，仍视为固定列。
+	private const double FixedColumnChangePixel = 12.0;
+
+	private const double FixedColumnStaticRatio = 0.08;
+
+	private const double FixedColumnSingleColumnRatio = 0.05;
+
+	private const double FixedColumnMotionRatio = 0.20;
+
+	// 两侧固定列合计上限。实际页面常见「侧栏 + 目录」同时固定，合计常超过选区一半；
+	// 只要中间仍留有可滚动的连续内容（至少 40% 宽度），就应识别并压缩到只拼接内容区。
+	private const double FixedColumnMaximumRatio = 0.60;
+
 	private const int CoarseRefineMax = 96;
 
 	private const double HintNoMotionScoreCeiling = 1.0;
@@ -1024,6 +1044,279 @@ public static class FrameStitcher
 		};
 	}
 
+	internal static ScreenFrame CropColumnsWithPixels(ScreenFrame frame, int left, int right)
+	{
+		left = Math.Clamp(left, 0, frame.Width);
+		right = Math.Clamp(right, left, frame.Width);
+		int width = right - left;
+		if (width <= 0 || width == frame.Width)
+		{
+			return frame;
+		}
+		int height = frame.Height;
+		byte[] gray = new byte[width * height];
+		int[] pixels = new int[width * height];
+		bool hasPixels = frame.Pixels.Length == frame.Width * height;
+		for (int row = 0; row < height; row++)
+		{
+			Array.Copy(frame.Gray, row * frame.Width + left, gray, row * width, width);
+			if (hasPixels)
+			{
+				Array.Copy(frame.Pixels, row * frame.Width + left, pixels, row * width, width);
+			}
+		}
+		return new ScreenFrame
+		{
+			Width = width,
+			Height = height,
+			Pixels = hasPixels ? pixels : Array.Empty<int>(),
+			Gray = gray
+		};
+	}
+
+	// 判断选区两侧是否存在不随页面滚动的固定区域（如网页侧栏、窗口滚动条）。
+	// 这类区域在相邻帧中像素几乎完全一致，如果逐帧拼接会在长图里重复出现，
+	// 并稀释配准用的行均值。要求在中间区域确实发生滚动时才给出结论。
+	internal static bool TryDetectFixedColumns(
+		ScreenFrame prev,
+		ScreenFrame next,
+		out int left,
+		out int right)
+	{
+		return TryDetectFixedColumns(prev, next, out left, out right, out _, out _);
+	}
+
+	internal static bool TryDetectFixedColumns(
+		ScreenFrame prev,
+		ScreenFrame next,
+		out int left,
+		out int right,
+		out string reason, out bool sparse,
+		int top = 0, int bottom = 0)
+	{
+		sparse = false;
+		left = 0;
+		right = 0;
+		reason = string.Empty;
+		int width = Math.Min(prev.Width, next.Width);
+		int height = Math.Min(prev.Height, next.Height);
+		if (width < 120
+			|| height < 120
+			|| prev.Gray.Length < width * height
+			|| next.Gray.Length < width * height)
+		{
+			reason = $"尺寸不足 {width}×{height}";
+			return false;
+		}
+		if (top < 0 || bottom < 0 || height - top - bottom < 120) return false;
+		int block = Math.Max(4, width / 64);
+		int blocks = width / block;
+		if (blocks < 8)
+		{
+			reason = $"列块过少 {blocks}";
+			return false;
+		}
+		int rowStep = Math.Max(2, (height - top - bottom) / 160);
+		int columnStep = Math.Max(1, block / 8);
+		double[] differences = new double[blocks];
+		double[] changeRatios = new double[blocks];
+		for (int index = 0; index < blocks; index++)
+		{
+			int startX = index * block;
+			int endX = Math.Min(width, startX + block);
+			long sum = 0L;
+			int samples = 0;
+			int changed = 0;
+			for (int y = top; y < height - bottom; y += rowStep)
+			{
+				int offset = y * width;
+				for (int x = startX; x < endX; x += columnStep)
+				{
+					int delta = Math.Abs(prev.Gray[offset + x] - next.Gray[offset + x]);
+					sum += delta;
+					if (delta > FixedColumnChangePixel)
+					{
+						changed++;
+					}
+					samples++;
+				}
+			}
+			differences[index] = samples > 0 ? sum / (double)samples : double.MaxValue;
+			changeRatios[index] = samples > 0 ? changed / (double)samples : 1.0;
+		}
+		int middleStart = blocks / 4;
+		int middleEnd = blocks - blocks / 4;
+		int middleCount = middleEnd - middleStart;
+		int movingCount = 0;
+		for (int index = middleStart; index < middleEnd; index++)
+		{
+			if (IsMovingColumn(differences[index], changeRatios[index]))
+			{
+				movingCount++;
+			}
+		}
+		// 稀疏文字只会改变少数列块。先验证分散的文字变化，再寻找有可见分隔线的静止面板。
+		sparse = movingCount * 2 < middleCount;
+		if (sparse)
+		{
+			int active = 0;
+			for (int index = 0; index < blocks; index++)
+				if (differences[index] > 2 && changeRatios[index] > 0.015) active++;
+			if (active >= 2)
+			{
+				left = FindPanelEdge(prev, next, top, height - bottom, false);
+				right = FindPanelEdge(prev, next, top, height - bottom, true);
+				if (left + right > 0 && left + right <= width * FixedColumnMaximumRatio)
+				{
+					return true;
+				}
+				left = right = 0;
+			}
+		}
+		if (middleCount <= 0 || sparse)
+		{
+			reason = $"中间内容未移动 {movingCount}/{middleCount}";
+			return false;
+		}
+		int leftBlocks = 0;
+		while (leftBlocks < blocks && IsStaticColumn(differences[leftBlocks], changeRatios[leftBlocks]))
+		{
+			leftBlocks++;
+		}
+		int rightBlocks = 0;
+		while (rightBlocks < blocks - leftBlocks
+			&& IsStaticColumn(differences[blocks - 1 - rightBlocks], changeRatios[blocks - 1 - rightBlocks]))
+		{
+			rightBlocks++;
+		}
+		int leftPixels = leftBlocks * block;
+		int rightPixels = rightBlocks * block;
+		int minimumFixed = Math.Max(8, width / 40);
+		if (leftPixels < minimumFixed)
+		{
+			leftPixels = 0;
+		}
+		if (rightPixels < minimumFixed)
+		{
+			rightPixels = 0;
+		}
+		if (leftPixels == 0 && rightPixels == 0)
+		{
+			reason = $"边缘未达到最小固定宽度 左={leftPixels} 右={rightPixels}";
+			return false;
+		}
+		if (leftPixels + rightPixels > width * FixedColumnMaximumRatio)
+		{
+			reason = $"固定列合计过宽 {leftPixels}+{rightPixels}/{width}";
+			return false;
+		}
+		left = leftPixels;
+		right = rightPixels;
+		return true;
+	}
+
+	// 空白边距也可能属于正文。仅在两帧中都存在连续纵向分隔线且外侧静止时认定面板。
+	private static int FindPanelEdge(ScreenFrame prev, ScreenFrame next, int start, int end, bool right)
+	{
+		int width = prev.Width;
+		int min = Math.Max(8, width / 40);
+		int step = Math.Max(1, (end - start) / 100);
+		int best = 0;
+		int dir = right ? -1 : 1;
+		int origin = right ? width - 1 : 0;
+		for (int x = 0; x < width * 2 / 5; x++)
+		{
+			int samples = 0, changed = 0, divider = 0;
+			for (int y = start; y < end; y += step)
+			{
+				int i = y * width + origin + dir * x;
+				if (Math.Abs(prev.Gray[i] - next.Gray[i]) > FixedColumnChangePixel) changed++;
+				// 窄滚动条的轨道可能只有 8~16 像素宽，滑块本身也会移动。
+				int threshold = x <= 20 ? 7 : 12;
+				if ((x >= min || x is >= 6 and <= 20)
+					&& Math.Abs(prev.Gray[i] - prev.Gray[i - dir]) >= threshold
+					&& Math.Abs(next.Gray[i] - next.Gray[i - dir]) >= threshold)
+					divider++;
+				samples++;
+			}
+			if (divider * 4 >= samples * 3) best = x;
+			if (changed * 20 > samples && (x >= 20 || changed * 3 > samples)) break;
+		}
+		return best;
+	}
+
+	private static bool IsStaticColumn(double mean, double ratio)
+	{
+		return mean <= FixedColumnDifferenceCeiling || ratio <= FixedColumnStaticRatio;
+	}
+
+	private static bool IsMovingColumn(double mean, double ratio)
+	{
+		return mean > FixedColumnMotionFloor && ratio > FixedColumnMotionRatio;
+	}
+
+	private static bool IsStaticColumnPixels(
+		ScreenFrame prev,
+		ScreenFrame next,
+		int width,
+		int height,
+		int column,
+		int rowStep, int top, int bottom)
+	{
+		int changed = 0;
+		int samples = 0;
+		for (int y = top; y < height - bottom; y += rowStep)
+		{
+			int index = y * width + column;
+			if (Math.Abs(prev.Gray[index] - next.Gray[index]) > FixedColumnChangePixel)
+			{
+				changed++;
+			}
+			samples++;
+		}
+		return samples > 0 && changed / (double)samples <= FixedColumnSingleColumnRatio;
+	}
+
+	// 块边界是粗粒度的：交界处的列块一半固定、一半内容，会被判成「在动」，
+	// 识别出的固定列因此比真实少几像素，长图边缘会残留一条重复竖条。
+	// 这里按列把边界补齐（只在「首帧保留一屏」的填充模式下使用）。
+	internal static void RefineFixedColumnEdges(
+		ScreenFrame prev,
+		ScreenFrame next,
+		ref int left,
+		ref int right, int top = 0, int bottom = 0)
+	{
+		int width = Math.Min(prev.Width, next.Width);
+		int height = Math.Min(prev.Height, next.Height);
+		if (width <= 0
+			|| height <= 0
+			|| prev.Gray.Length < width * height
+			|| next.Gray.Length < width * height)
+		{
+			return;
+		}
+		int block = Math.Max(4, width / 64);
+		int rowStep = Math.Max(2, height / 160);
+		if (left > 0)
+		{
+			int limit = Math.Min(width - right, left + block);
+			while (left < limit && IsStaticColumnPixels(prev, next, width, height, left, rowStep, top, bottom))
+			{
+				left++;
+			}
+		}
+		if (right > 0)
+		{
+			int floor = Math.Max(left, width - right - block);
+			while (right > 0
+				&& width - right - 1 >= floor
+				&& IsStaticColumnPixels(prev, next, width, height, width - right - 1, rowStep, top, bottom))
+			{
+				right++;
+			}
+		}
+	}
+
 	internal static readonly (double Left, double Right)[] CenterBands =
 	{
 		(0.16, 0.84),
@@ -1115,6 +1408,169 @@ public static class FrameStitcher
 		return samples > 0 ? sum / samples : double.MaxValue;
 	}
 
+	// 只有重叠区唯一时才延伸小选区。空白和重复纹理不提供可靠位移。
+	internal static bool TrySmallShift(ScreenFrame prev, ScreenFrame next, out int shift)
+	{
+		int w = prev.Width, h = prev.Height;
+		shift = 0;
+		if (next.Width != w || next.Height != h || w < 1 || h < 1) return false;
+		if (prev.Gray.AsSpan().SequenceEqual(next.Gray)) return true;
+		int min = Math.Max(3, h / 4);
+		for (int d = min - h; d <= h - min; d++)
+		{
+			if (d == 0) continue;
+			int n = w * (h - Math.Abs(d));
+			if (!prev.Gray.AsSpan(w * Math.Max(0, d), n)
+				.SequenceEqual(next.Gray.AsSpan(w * Math.Max(0, -d), n))) continue;
+			if (shift != 0) return false;
+			shift = d;
+		}
+		return shift != 0;
+	}
+
+	// 在旧设置声称静止的区域寻找随正文一起移动的笔画。时钟、光标等局部重绘不算。
+	internal static int CheckFixedBand(ScreenFrame prev, ScreenFrame next, int dh, int inset, bool bottom)
+	{
+		int w = prev.Width, h = prev.Height, distance = Math.Abs(dh);
+		if (inset <= 0 || distance == 0 || distance >= h || next.Width != w || next.Height != h) return inset;
+		var before = dh > 0 ? prev.Gray : next.Gray;
+		var after = dh > 0 ? next.Gray : prev.Gray;
+		int hits = 0, first = 0;
+		for (int margin = 0; margin < Math.Min(inset, h - distance); margin++)
+		{
+			int y = bottom ? h - 1 - margin - distance : margin;
+			int a = (y + distance) * w, b = y * w;
+			int changes = 0;
+			for (int x = 0; x < w; x += 16)
+			{
+				int len = Math.Min(16, w - x);
+				if (!before.AsSpan(a + x, len).SequenceEqual(after.AsSpan(b + x, len))) continue;
+				int offset = bottom ? a : b;
+				for (int i = offset + x; i < offset + x + len; i++)
+					if (Math.Abs(before[i] - after[i]) > 12) changes++;
+				if (changes >= Math.Min(6, w)) break;
+			}
+			if (changes < Math.Min(6, w)) continue;
+			if (++hits == 1) first = margin;
+			if (hits < 4) continue;
+			// 只接受两帧都有的横向分隔线，不把正文空白当成固定栏。
+			int step = bottom ? w : -w;
+			for (int edge = first; edge > 0; edge--)
+			{
+				int start = (bottom ? h - 1 - edge : edge) * w + w / 4, edges = 0;
+				for (int i = start; i < start + w / 2; i += 4)
+					if (Math.Abs(before[i] - before[i + step]) > 8 && Math.Abs(after[i] - after[i + step]) > 8) edges++;
+				if (edges * 5 >= w / 2 && edges > 0) return edge;
+			}
+			return 0;
+		}
+		return inset;
+	}
+
+	// 稀疏文字的整行均差很小，4px 的滚动容易被判为静止。
+	// 用变化区域中只出现一次的行投票，再逐行检查整段重叠，拒绝周期和局部动画干扰。
+	internal static bool TryExactTextShift(ScreenFrame prev, ScreenFrame next, int manualTop, int manualBottom,
+		out int shift, out int top, out int bottom)
+	{
+		int w = prev.Width, h = prev.Height;
+		top = manualTop;
+		bottom = manualBottom;
+		shift = 0;
+		if (w < 480 || h < 160 || w != next.Width || h != next.Height
+			|| prev.Gray.Length != w * h || next.Gray.Length != w * h) return false;
+
+		int minX = w, maxX = -1;
+		int first = h, last = -1, changed = 0;
+		// 屏幕边缘可能包含滚动条。仅用足够宽的变化定位正文，避免时钟跳字干扰边界。
+		const int margin = 16;
+		for (int y = top; y < h - bottom; y++)
+		{
+			int i = y * w;
+			if (prev.Gray.AsSpan(i, w).SequenceEqual(next.Gray.AsSpan(i, w))) continue;
+			int rowChanges = 0, x0 = w, x1 = -1;
+			for (int x = margin; x < w - margin; x += 4)
+			{
+				if (Math.Abs(prev.Gray[i + x] - next.Gray[i + x]) <= 12) continue;
+				rowChanges++;
+				x0 = Math.Min(x0, x);
+				x1 = x;
+			}
+			if (rowChanges < 4) continue;
+			first = Math.Min(first, y);
+			last = y;
+			changed += rowChanges;
+			minX = Math.Min(minX, x0);
+			maxX = Math.Max(maxX, x1);
+			// 候选位移仍须通过下方整个重叠区的逐像素核对。
+			if (changed > w * (h - top - bottom) / 20) return false;
+		}
+		if (last - first < 60 || changed < 40 || maxX - minX < 32) return false;
+		int left = Math.Max(margin, minX - 8);
+		int count = Math.Min(w - margin, maxX + 9) - left;
+		// 只在静止边缘内寻找贯穿正文宽度的分隔线，不把段落空白算入固定栏。
+		if (top == 0) top = FindSeparator(first, -1);
+		if (bottom == 0) bottom = FindSeparator(last, 1);
+		int end = h - bottom;
+		if (end - top < 120) return false;
+		var rows = new Dictionary<int, int>();
+		for (int y = top; y < end; y++)
+		{
+			int key = RowKey(prev.Gray, y);
+			if (!rows.TryAdd(key, y)) rows[key] = -1;
+		}
+		int[] votes = new int[2 * h];
+		int best = 0, total = 0;
+		for (int y = top; y < end; y++)
+		{
+			if (!rows.TryGetValue(RowKey(next.Gray, y), out int source) || source < 0 || source == y) continue;
+			total++;
+			int n = ++votes[h + source - y];
+			if (n > best)
+			{
+				best = n;
+				shift = source - y;
+			}
+		}
+		if (best < 8 || best * 3 < total * 2 || end - top - Math.Abs(shift) < MinOverlapFor(end - top))
+			return false;
+		int firstMatch = h, lastMatch = -1;
+		for (int y = top + Math.Max(0, -shift); y < end - Math.Max(0, shift); y++)
+		{
+			int i = y * w + left;
+			var row = next.Gray.AsSpan(i, count);
+			if (!row.SequenceEqual(prev.Gray.AsSpan(i + shift * w, count))) return false;
+			if (!row.SequenceEqual(prev.Gray.AsSpan(i, count)))
+			{
+				firstMatch = Math.Min(y, firstMatch);
+				lastMatch = y;
+			}
+		}
+		return lastMatch - firstMatch >= 48;
+
+		int RowKey(byte[] gray, int y)
+		{
+			int value = 17;
+			int offset = y * w + left;
+			for (int i = offset; i < offset + count; i += 2)
+				value = unchecked(value * 31 + gray[i]);
+			return value;
+		}
+
+		int FindSeparator(int start, int dir)
+		{
+			for (int y = start; y + dir >= 0 && y + dir < h; y += dir)
+			{
+				int edges = 0;
+				int i = y * w + w / 4;
+				for (int x = i; x < i + w / 2; x += 4)
+					if (Math.Abs(prev.Gray[x] - prev.Gray[x + dir * w]) > 8
+						&& Math.Abs(next.Gray[x] - next.Gray[x + dir * w]) > 8) edges++;
+				if (edges * 5 >= w / 2) return dir < 0 ? y : h - y - 1;
+			}
+			return 0;
+		}
+	}
+
 	internal static bool ValidateScrollShift(
 		ScreenFrame prev,
 		ScreenFrame next,
@@ -1123,17 +1579,34 @@ public static class FrameStitcher
 		ref int fixedBottomRows,
 		ScreenFrame? first,
 		out string reason,
-		int hint = 0)
+		int hint = 0, int manualTop = 0, int manualBottom = 0)
 	{
 		reason = string.Empty;
 		if (dh == 0)
 		{
+			// 有滚轮输入却被判成零位移时，再用严格静止判定复核一次：
+			// 若画面其实仍在变化，直接按零位移拼接会把已有内容重复一遍。
+			int zeroWidth = Math.Min(prev.Width, next.Width);
+			int zeroHeight = Math.Min(prev.Height, next.Height);
+			if (hint != 0
+				&& zeroWidth > 0
+				&& zeroHeight >= 24
+				&& prev.Gray.Length >= zeroWidth * zeroHeight
+				&& next.Gray.Length >= zeroWidth * zeroHeight
+				&& !TryEstimateNoMotion(prev.Gray, next.Gray, zeroWidth, zeroHeight, allowLargeDynamicArea: false, out _))
+			{
+				reason = "有滚动输入但画面仍在变化";
+				return false;
+			}
 			return true;
 		}
 		int expectedShift = Math.Abs(hint);
 		int detectedShift = Math.Abs(dh);
+		// 检测位移与滚轮估计差太多时拒绝：偏小通常是页面还没绘制完，
+		// 偏大通常是内容周期性重复导致的错误匹配。允许的偏差收窄到 40 行，
+		// 真正的大跨度滚动由“跨度超限自动回滚补齐”兜底。
 		if (expectedShift >= 12
-			&& Math.Abs(detectedShift - expectedShift) > Math.Max(96, expectedShift / 2))
+			&& Math.Abs(detectedShift - expectedShift) > Math.Max(40, expectedShift / 2))
 		{
 			reason = $"滚动跨度异常 dh={detectedShift} hint={expectedShift}";
 			return false;
@@ -1155,7 +1628,8 @@ public static class FrameStitcher
 			reason = "尺寸无效";
 			return false;
 		}
-		if (fixedTopRows > 0
+		if (manualTop > 0) fixedTopRows = manualTop;
+		else if (fixedTopRows > 0
 			&& first != null
 			&& !EdgeBandMatches(first, next, width, height, fixedTopRows, top: true))
 		{
@@ -1164,13 +1638,13 @@ public static class FrameStitcher
 				fixedTopRows = 0;
 			}
 		}
-		if (fixedBottomRows > 0
+		if (manualBottom == 0 && fixedBottomRows > 0
 			&& first != null
 			&& fixedBottomRows < Math.Max(8, height / 20))
 		{
 			fixedBottomRows = 0;
 		}
-		if (fixedBottomRows > 0
+		if (manualBottom == 0 && fixedBottomRows > 0
 			&& first != null
 			&& !EdgeBandMatches(first, next, width, height, fixedBottomRows, top: false))
 		{
@@ -1181,6 +1655,7 @@ public static class FrameStitcher
 			}
 			fixedBottomRows = 0;
 		}
+		if (manualBottom > 0) fixedBottomRows = manualBottom;
 		int maximumInsets = height - MinOverlapFor(height);
 		fixedTopRows = Math.Clamp(fixedTopRows, 0, maximumInsets);
 		fixedBottomRows = Math.Clamp(fixedBottomRows, 0, maximumInsets - fixedTopRows);
@@ -1191,14 +1666,15 @@ public static class FrameStitcher
 		int contentTop = fixedTopRows;
 		int contentBottom = height - fixedBottomRows;
 		int shift = Math.Abs(dh);
-		int overlap = height - shift;
-		if (overlap < MinOverlapFor(height))
+		int contentHeight = contentBottom - contentTop;
+		int overlap = contentHeight - shift;
+		if (overlap < MinOverlapFor(contentHeight))
 		{
 			reason = "重叠不足";
 			return false;
 		}
-		int prevStart = dh >= 0 ? shift : 0;
-		int nextStart = dh < 0 ? shift : 0;
+		int prevStart = contentTop + Math.Max(0, dh);
+		int nextStart = contentTop + Math.Max(0, -dh);
 		bool[] prevStructured = new bool[height];
 		bool[] nextStructured = new bool[height];
 		for (int row = contentTop; row < contentBottom; row++)
@@ -1214,6 +1690,11 @@ public static class FrameStitcher
 		double seamShiftSum = 0;
 		double seamZeroSum = 0;
 		int seamBadRows = 0;
+		const int tearSegments = 8;
+		double[] tearSegmentSums = new double[tearSegments];
+		int[] tearSegmentRows = new int[tearSegments];
+		int[,] tearSamplePrev = new int[tearSegments, 3];
+		int[,] tearSampleNext = new int[tearSegments, 3];
 		for (int row = 0; row < overlap; row += seamStep)
 		{
 			int prevRow = prevStart + row;
@@ -1262,6 +1743,14 @@ public static class FrameStitcher
 			{
 				seamGoodRows++;
 			}
+			int tearSegment = Math.Min(tearSegments - 1, row * tearSegments / overlap);
+			if (tearSegmentRows[tearSegment] < 3)
+			{
+				tearSamplePrev[tearSegment, tearSegmentRows[tearSegment]] = prevRow;
+				tearSampleNext[tearSegment, tearSegmentRows[tearSegment]] = nextRow;
+			}
+			tearSegmentSums[tearSegment] += rowShift;
+			tearSegmentRows[tearSegment]++;
 			evidenced++;
 		}
 		if (structuredSeamRows >= 6 && seamFixedRows >= structuredSeamRows - 1 && seamShiftSum < 0.5)
@@ -1271,10 +1760,55 @@ public static class FrameStitcher
 		}
 		if (evidenced >= 4)
 		{
+			// 帧内撕裂：画面上下半部对应不同滚动位置（常见于滚动动画中途抓帧）。
+			// 正确位移下各段接缝都应接近 0；若相邻两段一段几乎完全对齐、另一段明显错位，
+			// 且错位段的内容能在上一帧更早的位置找到（只是滞后，不是真的新内容），
+			// 说明这一帧内部已经裂开，拼接会把文字切成两半。动态内容不满足滞后匹配，因此不会误拒。
+			for (int index = 0; index + 1 < tearSegments; index++)
+			{
+				if (tearSegmentRows[index] < 3 || tearSegmentRows[index + 1] < 3)
+				{
+					continue;
+				}
+				double firstSegment = tearSegmentSums[index] / tearSegmentRows[index];
+				double secondSegment = tearSegmentSums[index + 1] / tearSegmentRows[index + 1];
+				double lowerSegment = Math.Min(firstSegment, secondSegment);
+				double higherSegment = Math.Max(firstSegment, secondSegment);
+				if (higherSegment < 14.0 || lowerSegment > 1.0 || higherSegment - lowerSegment < 13.0)
+				{
+					continue;
+				}
+				int mismatchSegment = firstSegment >= secondSegment ? index : index + 1;
+				double bestLagSad = double.MaxValue;
+				int samples = Math.Min(3, tearSegmentRows[mismatchSegment]);
+				for (int sample = 0; sample < samples; sample++)
+				{
+					int samplePrevRow = tearSamplePrev[mismatchSegment, sample];
+					int sampleNextRow = tearSampleNext[mismatchSegment, sample];
+					for (int lag = 4; lag <= 64; lag += 2)
+					{
+						int candidate = samplePrevRow - lag;
+						if (candidate < contentTop)
+						{
+							break;
+						}
+						double sad = EdgeSad(prev.Gray, next.Gray, width, candidate, sampleNextRow, 1);
+						if (sad < bestLagSad)
+						{
+							bestLagSad = sad;
+						}
+					}
+				}
+				if (bestLagSad <= 2.5)
+				{
+					reason = $"帧内撕裂 段{index}={firstSegment:F1} 段{index + 1}={secondSegment:F1} 滞后匹配={bestLagSad:F1}";
+					return false;
+				}
+			}
 			double seamShift = seamShiftSum / evidenced;
 			double seamZero = seamZeroSum / evidenced;
 			double seamBadFraction = seamBadRows / (double)evidenced;
-			bool smallSeam = seamShift <= 56.0;
+			bool smallSeam = seamShift <= 28.0;
 			if (TraceEnabled)
 			{
 				Console.WriteLine($"TRACE seam dh={dh} shift={seamShift:F1} zero={seamZero:F2} bad={seamBadFraction:F2} good={seamGoodRows}/{evidenced}");
@@ -1282,7 +1816,7 @@ public static class FrameStitcher
 			int minimumGoodRows = Math.Max(3, evidenced / 5);
 			int maximumBadRows = Math.Max(4, (evidenced * 3) / 5);
 			if (seamZero <= 0.75
-				&& seamShift >= (smallSeam ? 50.0 : 2.5)
+				&& seamShift >= (smallSeam ? 24.0 : 2.5)
 				&& seamGoodRows < minimumGoodRows)
 			{
 				reason = $"接缝未刷新 shift={seamShift:F1}";
@@ -1296,7 +1830,7 @@ public static class FrameStitcher
 				reason = $"接缝错位 shift={seamShift:F1} bad={seamBadFraction:F2} good={seamGoodRows}/{evidenced}";
 				return false;
 			}
-			if (seamShift >= (smallSeam ? 50.0 : 28.0)
+			if (seamShift >= (smallSeam ? 24.0 : 20.0)
 				&& seamBadRows >= (evidenced * 3) / 4)
 			{
 				reason = $"接缝错位 shift={seamShift:F1} bad={seamBadFraction:F2}";
@@ -1505,6 +2039,22 @@ public static class FrameStitcher
 		return samples > 0 ? total / (double)samples : double.MaxValue;
 	}
 
+	// 诊断用：正确位移时，上一帧底部 shift 行与下一帧顶部 shift 行应是不同内容；
+	// 如果两者高度相似，说明这个位移把已有内容又拼了一遍（重复/错位）。
+	internal static double MeasureSeamRepeat(ScreenFrame prev, ScreenFrame next, int dh)
+	{
+		int width = Math.Min(prev.Width, next.Width);
+		int height = Math.Min(prev.Height, next.Height);
+		int shift = Math.Abs(dh);
+		if (width <= 0 || shift < 4 || shift >= height - 4
+			|| prev.Gray.Length < width * height
+			|| next.Gray.Length < width * height)
+		{
+			return double.MaxValue;
+		}
+		return EdgeSad(prev.Gray, next.Gray, width, height - shift, 0, shift);
+	}
+
 	private static bool AppendBlockRepeatsPrevious(
 		ScreenFrame prev,
 		ScreenFrame next,
@@ -1577,10 +2127,12 @@ public static class FrameStitcher
 
 		bool IsDuplicate(int earlier, (int Run, int Structured, double Average) scanned)
 		{
-			int minimumRun = Math.Max(requiredRun, appendRows / 3);
+			// 只有“新增条带几乎整条与更早条带相同”才判重复。
+			// 旧阈值（1/3 条带）会把表格/卡片列表等周期内容误判为重复拼接。
+			int minimumRun = Math.Max(requiredRun, (appendRows * 9 + 9) / 10);
 			if (earlier > 40)
 			{
-				minimumRun = Math.Max(minimumRun, appendRows / 2);
+				minimumRun = Math.Max(minimumRun, appendRows * 3 / 4);
 			}
 			return scanned.Run >= minimumRun
 				&& scanned.Structured >= minimumRun + 4
@@ -1681,9 +2233,12 @@ public static class FrameStitcher
 		score = double.MaxValue;
 		int width = Math.Min(prev.Width, next.Width);
 		int height = Math.Min(prev.Height, next.Height);
-		if (width <= 0 || height < 24)
+		if (width <= 0 || height <= 0 || prev.Width != next.Width || prev.Height != next.Height) return false;
+		if (width < 32 || height < 120)
 		{
-			return false;
+			if (!prev.Gray.AsSpan().SequenceEqual(next.Gray)) return false;
+			score = 0;
+			return true;
 		}
 		return TryEstimateNoMotion(prev.Gray, next.Gray, width, height, allowLargeDynamicArea: true, out score);
 	}
@@ -1694,6 +2249,7 @@ public static class FrameStitcher
 		{
 			return false;
 		}
+		if (prev.Width < 32 || prev.Height < 120) return true;
 		if (!TryEstimateOffset(prev, next, out int dh, out double offsetScore))
 		{
 			score = offsetScore;
@@ -1701,6 +2257,25 @@ public static class FrameStitcher
 		}
 		score = offsetScore;
 		return dh == 0;
+	}
+
+	// 判断连续两帧是否"足够接近静止"：用行差异中位数衡量。
+	// 慢速滚动（每帧几行）仍会被视为稳定并立即处理；快速滚动中的大幅画面变化
+	// 会被判为未稳定，从而等到页面绘制完成再抓帧，避免撕裂帧进入拼接。
+	internal static bool IsStableEnough(ScreenFrame prev, ScreenFrame next, double maximumMedianRowDifference)
+	{
+		int width = Math.Min(prev.Width, next.Width);
+		int height = Math.Min(prev.Height, next.Height);
+		if (width <= 0
+			|| height < 24
+			|| prev.Gray.Length < width * height
+			|| next.Gray.Length < width * height)
+		{
+			return false;
+		}
+		double[] differences = RowDifferences(prev.Gray, next.Gray, width, height);
+		Array.Sort(differences);
+		return differences[differences.Length / 2] <= maximumMedianRowDifference;
 	}
 
 	internal static bool TryEstimateRelativeOffset(
@@ -2511,6 +3086,108 @@ public static class FrameStitcher
 			}
 		}
 		return true;
+	}
+
+	// 对齐阶段偶尔给不出固定行数（刚滚动、画面还没稳定）。
+	// 这里用与配准相同的行差异数据补测一次，避免固定栏被当成内容拼进长图。
+	internal static bool TryDetectFixedRows(
+		ScreenFrame prev,
+		ScreenFrame next,
+		out int top,
+		out int bottom)
+	{
+		return TryDetectFixedRows(prev, next, out top, out bottom, out _);
+	}
+
+	internal static bool TryDetectFixedRows(
+		ScreenFrame prev,
+		ScreenFrame next,
+		out int top,
+		out int bottom,
+		out string reason)
+	{
+		top = 0;
+		bottom = 0;
+		reason = string.Empty;
+		int width = Math.Min(prev.Width, next.Width);
+		int height = Math.Min(prev.Height, next.Height);
+		if (width < 32
+			|| height < 120
+			|| prev.Gray.Length < width * height
+			|| next.Gray.Length < width * height)
+		{
+			reason = $"尺寸不足 {width}×{height}";
+			return false;
+		}
+		bool[] moving = MovingRows(prev.Gray, next.Gray, width, height);
+		// 补测允许合并贴着顶/底的短移动段：固定栏内部的动画常常紧挨边缘，
+		// 若不合并，固定栏前半段会被行差异切成「移动」，整条固定栏就认不出来。
+		SmoothShortMovingRuns(moving, Math.Max(8, height / 24), allowEdge: true);
+		int movingRows = 0;
+		foreach (bool value in moving)
+		{
+			if (value)
+			{
+				movingRows++;
+			}
+		}
+		// 画面还没真正滚动时，整帧都「没动」，补测会把内容误判成固定栏。
+		if (movingRows < Math.Max(8, height / 6))
+		{
+			reason = $"移动行 {movingRows} 不足";
+			return false;
+		}
+		CountEdgeFixedRows(moving, out top, out bottom);
+		int minimum = Math.Max(8, height / 20);
+		int maximum = height / 3;
+		if (top > maximum || bottom > maximum)
+		{
+			int detectedTop = top;
+			int detectedBottom = bottom;
+			top = 0;
+			bottom = 0;
+			reason = $"固定行过大 {detectedTop}/{detectedBottom}（上限 {maximum}）";
+			return false;
+		}
+		if (top < minimum && bottom < minimum)
+		{
+			int detectedTop = top;
+			int detectedBottom = bottom;
+			top = 0;
+			bottom = 0;
+			reason = $"固定行不足 {detectedTop}/{detectedBottom}（下限 {minimum}，移动行 {movingRows}，首行移动={moving[0]}，末行移动={moving[moving.Length - 1]}，prev0={prev.Gray[0]},{prev.Gray[1]},{prev.Gray[2]} next0={next.Gray[0]},{next.Gray[1]},{next.Gray[2]}）";
+			return false;
+		}
+		return true;
+	}
+
+	// 固定栏里的局部动画（时间、状态文字）会形成很短的「移动」段。
+	// 这些段不是真正的滚动内容，并回固定段后再统计边缘固定行数。
+	private static void SmoothShortMovingRuns(bool[] moving, int maxRun, bool allowEdge = false)
+	{
+		int index = 0;
+		while (index < moving.Length)
+		{
+			if (!moving[index])
+			{
+				index++;
+				continue;
+			}
+			int start = index;
+			while (index < moving.Length && moving[index])
+			{
+				index++;
+			}
+			// 只合并被静态行夹在中间的短移动段（固定栏内部的动画）；
+			// 贴着顶/底边缘的移动段属于滚动内容，不能并回固定段。
+			if (index - start < maxRun && (allowEdge || (start > 0 && index < moving.Length)))
+			{
+				for (int row = start; row < index; row++)
+				{
+					moving[row] = false;
+				}
+			}
+		}
 	}
 
 	private static void CountEdgeFixedRows(bool[] moving, out int top, out int bottom)

@@ -1,6 +1,6 @@
 param(
     [string]$Repo = "07vvvv/LongShot",
-    [string]$Version = "1.4.3",
+    [string]$Version = "",
     [string]$Tag = "",
     [switch]$SkipBuild,
     [switch]$SkipRelease
@@ -8,8 +8,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 $projectRoot = $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($Tag)) {
-    $Tag = "v$Version"
+$project = Join-Path $projectRoot "src\LongShot\LongShot.csproj"
+$metadata = [xml](Get-Content -LiteralPath $project -Raw -Encoding UTF8)
+$current = $metadata.SelectSingleNode("/Project/PropertyGroup/Version").InnerText
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = $current }
+if ([string]::IsNullOrWhiteSpace($Tag)) { $Tag = "v$Version" }
+if ($Version -ne $current -or $Tag -cne "v$current") {
+    throw "The project version and the requested tag must agree (v$current)."
 }
 
 Push-Location $projectRoot
@@ -18,7 +23,6 @@ try {
         throw "git is required."
     }
 
-    $project = Join-Path $projectRoot "src\LongShot\LongShot.csproj"
     $publishDir = Join-Path $projectRoot "dist\LongShot-$Version\win-x64"
     if (-not $SkipBuild) {
         Write-Host "==> Publishing $Tag" -ForegroundColor Cyan
@@ -55,7 +59,7 @@ try {
     Write-Host "    SHA256 $hash"
 
     Write-Host "==> Committing source" -ForegroundColor Cyan
-    git add -A
+    git add -- .gitignore CHANGELOG.md README.md README.en.md ROLLBACK.md SIGNING.md src scripts tools upload-to-github.cmd upload-to-github.ps1
     if ($LASTEXITCODE -ne 0) {
         throw "git add failed."
     }

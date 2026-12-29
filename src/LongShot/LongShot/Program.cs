@@ -108,6 +108,15 @@ internal static class Program
 		if (!diagnostic && !SingleInstance.TryClaim())
 		{
 			StartLog.Write("单实例：已有实例，本次退出");
+			if (SingleInstance.HasOlderInstance())
+			{
+				StartLog.Write("单实例：检测到不同路径的实例在运行（可能是更新前的旧版本）");
+				MessageBox.Show(
+					"检测到还有一个旧版 LongShot 正在运行（可能是更新前启动、一直驻留托盘的进程）。\n\n请右键任务栏托盘里的 LongShot 图标，选择「彻底退出」，然后再启动本版本。\n\n否则你用的仍是旧版本，修复不会生效。",
+					"LongShot 需要重新启动",
+					MessageBoxButtons.OK,
+					MessageBoxIcon.Information);
+			}
 			return;
 		}
 		if (diagnostic)
@@ -163,6 +172,9 @@ internal static class Program
 			break;
 		case "--headlesscapturetest":
 			HeadlessCaptureTestRunner.Run();
+			break;
+		case "--realwindowtest":
+			RealWindowTestRunner.Run(Environment.GetEnvironmentVariable("LONGSHOT_REAL_WINDOW_TITLE") ?? "DeepSeek Harness");
 			break;
 		case "--datatest":
 			DataTestRunner.Run();
@@ -260,7 +272,7 @@ internal static class Program
                 return mode is "--probe" or "--selftest" or "--uitest" or "--stitchtest" or "--stitchstress" or "--grabtest"
 			or "--overlaytest" or "--livetest" or "--uishot" or "--aligntest" or "--startuptest" or "--makeicon"
                         or "--pathtest" or "--datatest" or "--logprobe" or "--livetestsmooth" or "--livetestignored"
-			or "--headlesscapturetest" or "--tearprobe" or "--uiborder";
+			or "--headlesscapturetest" or "--tearprobe" or "--uiborder" or "--realwindowtest";
 	}
 #endif
 

@@ -30,6 +30,37 @@ internal static class UiSmokeRunner
 				Console.WriteLine($"  PASS：选区窗口构造正常，覆盖范围 {selector.Bounds.Width}×{selector.Bounds.Height}（未显示）");
 			}
 			bool compact = form.PageCountForTest == 2 && form.SegmentsForTest.ItemCount == 2;
+			bool fixedRegionOk;
+			using (FixedRegionDialog dialog = new FixedRegionDialog(new AppSettings
+			{
+				FixedLeft = 117,
+				FixedTop = 69,
+				FixedBottom = 240
+			}))
+			{
+				dialog.CreateControl();
+				fixedRegionOk = dialog.FixedLeft == 117
+					&& dialog.FixedRight == 0
+					&& dialog.FixedTop == 69
+					&& dialog.FixedBottom == 240;
+				Console.WriteLine(fixedRegionOk
+					? "  PASS：固定区域对话框可创建并回填（左 117、顶 69、底 240）。"
+					: $"  FAIL：固定区域对话框回填异常（左={dialog.FixedLeft} 右={dialog.FixedRight} 顶={dialog.FixedTop} 底={dialog.FixedBottom}）。");
+			}
+			var preserved = form.CheckFixedSettingsForTest(new AppSettings
+			{
+				FixedLeft = 117, FixedRight = 95, FixedTop = 69, FixedBottom = 240
+			});
+			bool retained = preserved.FixedLeft == 117 && preserved.FixedRight == 95
+				&& preserved.FixedTop == 69 && preserved.FixedBottom == 240;
+			using (var dialog = new FixedRegionDialog(preserved))
+			{
+				dialog.ResetToAutomatic();
+				retained &= dialog.FixedLeft == 0 && dialog.FixedRight == 0
+					&& dialog.FixedTop == 0 && dialog.FixedBottom == 0;
+			}
+			fixedRegionOk &= retained;
+			Console.WriteLine(retained ? "  PASS：普通设置保留四侧固定值，全部自动可重置。" : "  FAIL：固定区域设置丢失或重置失败。");
 			TextBox? folderBox = FindControlByAccessibleName(form, "截图保存目录") as TextBox;
 			bool folderHintVisible = folderBox?.PlaceholderText.Contains("LongShot", StringComparison.Ordinal) == true;
 			bool focusCuesSuppressed = true;
@@ -61,6 +92,7 @@ internal static class UiSmokeRunner
 				? "  PASS：自绘按钮已关闭系统焦点矩形，启动时不会出现额外边框。"
 				: "  FAIL：仍有自绘按钮会绘制系统焦点矩形。");
 			ok = compact
+				&& fixedRegionOk
 				&& folderHintVisible
 				&& advancedSelected
 				&& returnedToCommon

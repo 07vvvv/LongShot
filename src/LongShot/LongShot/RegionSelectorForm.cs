@@ -45,13 +45,25 @@ public sealed class RegionSelectorForm : Form
 
 	private const int WheelSettlePollMilliseconds = 12;
 
-	private const int WheelSettleTimeoutMilliseconds = 2500;
+	private const int WheelSettleTimeoutMilliseconds = 3500;
 
 	private const int WheelStableComparisonsRequired = 2;
 
-	private const int WheelAmbiguousStableComparisons = 6;
+	private const int WheelAmbiguousStableComparisons = 12;
 
 	private const int WheelSettleQuietMilliseconds = 140;
+
+	// 连续抓帧的行差异中位数低于该值才认为画面已经稳定，可以配准。
+	// 慢速滚动（每帧几行）仍会立即处理；快速滚动中的大幅变化会等到绘制完成。
+	private const double WheelCaptureStableMedianDifference = 6.0;
+
+	private const int MaxGapRecoveryAttempts = 2;
+
+	private const int MaxGapRecoveryTotal = 8;
+
+	private const int WheelGapRecoveryDefaultRowsPerStep = 96;
+
+	private const int MinHintShiftRows = 8;
 
 	private const int WheelFinishSettleQuietMilliseconds = 220;
 
@@ -79,6 +91,11 @@ public sealed class RegionSelectorForm : Form
 
 	private const int NativeWheelFastIntervalMilliseconds = 16;
 
+	// A single wheel notch can move most of a short viewport. Sample twice
+	// per 60 Hz refresh during the active part of a gesture, then back off.
+	private const int ShortViewportFrameMilliseconds = 8;
+	private const int ShortViewportBurstMilliseconds = 160;
+
 	private const int NativeWheelStableFramesToFinish = 3;
 
 	private const int NativeWheelMaxConsecutiveMisses = 18;
@@ -89,9 +106,17 @@ public sealed class RegionSelectorForm : Form
 
 	private const double WheelFastTrustScore = 0.75;
 
+	private static readonly TimeSpan HintLifetime = TimeSpan.FromMilliseconds(1500);
+
+	private const int InitialDirectionHintRows = 64;
+
+	private const int MaxAlignmentRejectLogs = 20;
+
+	private const int MaxAlignmentAcceptLogs = 20;
+
 	private const string AlignmentWarning = "正在确认滚动位置…";
 
-	private const string IncompleteOnMiss = "连续无法配准滚动位置，部分内容可能未抓取，请取消后重试。";
+	private const string IncompleteOnMiss = "连续无法配准滚动位置，部分内容可能未抓取。";
 
 	private const string IncompleteOnGap = "画面变化跨度过大，部分内容未抓取，请扩大选区或取消后重试。";
 
@@ -99,15 +124,15 @@ public sealed class RegionSelectorForm : Form
 
 	private const string IncompleteOnCaptureFailure = "连续抓帧失败，无法确认页面内容是否完整，请关闭其他占用资源较大的程序后重试。";
 
-	private const string IncompleteOnUnstable = "页面持续滚动或动画变化，未能确认画面停稳；为避免缺失内容，本次未保存长图，请稍后重试。";
+	private const string IncompleteOnUnstable = "页面持续滚动或动画变化，未能确认画面停稳，请稍后重试。";
 
-	private const string IncompleteOnWheelDelivery = "无法向目标窗口发送滚动，未保存不完整长图；请确认选区仍在目标页面内后重试。";
+	private const string IncompleteOnWheelDelivery = "无法向目标窗口发送滚动，请确认选区仍在目标页面内后重试。";
 
-	private const string IncompleteOnWheelNoResponse = "目标页面没有响应滚轮，未保存长图；请把指针移到可滚动内容上后重试。";
+	private const string IncompleteOnWheelNoResponse = "目标页面没有响应滚轮，请把指针移到可滚动内容上后重试。";
 
 	private const string IncompleteOnLimit = "已达长图尺寸上限，继续滚动会丢失后续内容；本次未保存长图。请提高上限、缩小选区或分段截图后重试。";
 
-	private const string IncompleteOnGeometry = "截图区域尺寸在抓取过程中发生变化，无法保证拼接内容完整；本次未保存长图，请重新框选后重试。";
+	private const string IncompleteOnGeometry = "截图区域尺寸在抓取过程中发生变化，无法保证拼接内容完整，请重新框选后重试。";
 
 	private static readonly Color Line = Color.FromArgb(234, 234, 234);
 
@@ -119,7 +144,7 @@ public sealed class RegionSelectorForm : Form
 
 	private readonly CaptureNative.LowLevelMouseProc _keyboardProc;
 
-	private readonly ScrollAccumulator _accumulator;
+	private ScrollAccumulator _accumulator;
 
 	private readonly WheelScrollQueue _wheelQueue = new WheelScrollQueue();
 
@@ -157,13 +182,69 @@ public sealed class RegionSelectorForm : Form
 
 	private bool _resultRaised;
 
+	private int _alignmentRejectLogs;
+
+	private int _alignmentAcceptLogs;
+
 	private CaptureHud? _hud;
 
 	private bool _hudOverlapsSelection;
 
 	private ScreenFrame? _previous;
 
+
+	private readonly CaptureHistory _history = new();
+	private readonly bool _traceCapture = Environment.GetEnvironmentVariable("LONGSHOT_CAPTURE_TRACE") == "1";
+	private string _session = "";
+	private int _frameId;
+	private int _referenceId;
+
+	private void TraceFrame(string outcome, int dh = 0, int added = 0)
+	{
+		if (!_traceCapture) return;
+		StartLog.Write($"session={_session} frame={++_frameId} ref={_referenceId} outcome={outcome} " +
+			$"dh={dh} cursor={_accumulator.Cursor} min={_accumulator.MinCursor} max={_accumulator.MaxCursor} " +
+			$"rows={_accumulator.Rows} added={added} gap={_accumulator.MissingRows} " +
+			$"insets={_fixedColumnLeft},{_observedFixedTop},{_fixedColumnRight},{_observedFixedBottom}");
+	}
+
+
+	private int _observedFixedTop;
+
+	private int _observedFixedBottom;
+
+
+	private int _manualFixedTop;
+
+	private int _manualFixedBottom;
+
+	// 手动指定左右固定宽度时，首帧要保留完整宽度（填充模式），后续帧才裁剪。
+	private bool _manualFixedColumns;
+
+
+
 	private ScreenFrame? _first;
+
+	private ScreenFrame? _rawFirst;
+
+	private bool _fixedColumnsResolved;
+
+	private int _fixedColumnLeft;
+
+	private int _fixedColumnRight;
+
+	private ScrollPane? _pane;
+
+	private int _fixedColumnProbeAttempts;
+	private (int Left, int Right, int Cursor)? _panelCandidate;
+
+	private string? _fixedColumnsMessage;
+
+	private bool _gapRecoveryPending;
+
+	private int _gapRecoveryAttempts;
+
+	private int _gapRecoveryTotal;
 
 	private int _skipped;
 
@@ -228,6 +309,10 @@ public sealed class RegionSelectorForm : Form
 
 	internal int CursorForTest => _accumulator.Cursor;
 
+	internal int OutputWidthForTest => _accumulator.Width;
+
+	internal string? FixedColumnsMessageForTest => _fixedColumnsMessage;
+
 	internal int MissingRowsForTest => _accumulator.MissingRows;
 
 	internal bool HasContentForTest => _accumulator.HasContent;
@@ -272,7 +357,7 @@ public sealed class RegionSelectorForm : Form
 		AutoScaleMode = AutoScaleMode.Dpi;
 		_mouseProc = OnMouseHook;
 		_keyboardProc = OnKeyboardHook;
-		_timer.Tick += (object? _, EventArgs _) => GrabOnceAsync();
+		_timer.Tick += (object? _, EventArgs _) => { _ = GrabOnceAsync(); };
 	}
 
 	internal bool InvokeHookForTest(int message)
@@ -354,14 +439,35 @@ public sealed class RegionSelectorForm : Form
 
 	internal long LastWheelInputTicksForTest => Interlocked.Read(ref _lastWheelInputTicks);
 
+	internal int WheelDirectionForTest => _wheelDirectionHint;
+
 	internal ScreenFrame RentNativeFrameForTest(ScreenFrame? excludeA, ScreenFrame? excludeB)
 	{
 		return RentNativeFrame(excludeA, excludeB);
 	}
 
+	internal bool ApplyOffsetForTest(ScreenFrame frame, int dh, int top, int bottom)
+	{
+		return ApplyAlignedFrame(frame, dh, top, bottom);
+	}
+
+	internal bool ReadFrameForTest() => ProcessFrame(CaptureFrame());
+
+	internal void DragForTest(Point from, Point to)
+	{
+		HeadlessForTest = true;
+		OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, from.X, from.Y, 0));
+		OnMouseUp(new MouseEventArgs(MouseButtons.Left, 1, to.X, to.Y, 0));
+	}
+
 	internal Bitmap BuildBitmapForTest()
 	{
 		return _accumulator.BuildBitmap();
+	}
+
+	internal Task GrabOnceForTestAsync()
+	{
+		return GrabOnceAsync();
 	}
 
 	internal void EndHeadlessCaptureForTest()
@@ -402,8 +508,26 @@ public sealed class RegionSelectorForm : Form
 		_nativeFramePool.Clear();
 		_previous = null;
 		_first = null;
+		_rawFirst = null;
+		_history.Clear();
+		_manualFixedColumns = false;
+		_fixedColumnLeft = _fixedColumnRight = 0;
+		_fixedColumnsResolved = false;
+		_pane = null;
+		_fixedColumnProbeAttempts = 0;
+		_panelCandidate = null;
+		_observedFixedTop = 0;
+		_observedFixedBottom = 0;
+		_manualFixedTop = 0;
+		_manualFixedBottom = 0;
+		_fixedColumnsMessage = null;
 		_skipped = 0;
 		_missStreak = 0;
+		_alignmentRejectLogs = 0;
+		_alignmentAcceptLogs = 0;
+		_gapRecoveryPending = false;
+		_gapRecoveryAttempts = 0;
+		_gapRecoveryTotal = 0;
 		_lastDh = 0;
 		_wheelDirectionHint = 0;
 		_wheelStepsWithoutMotion = 0;
@@ -503,12 +627,6 @@ public sealed class RegionSelectorForm : Form
 		}
 		_dragging = false;
 		_selection = Normalize(_dragStart, e.Location);
-		if (_selection.Width < 16 || _selection.Height < 32)
-		{
-			_selection = Rectangle.Empty;
-			Invalidate();
-			return;
-		}
 		BeginCapture();
 	}
 
@@ -519,9 +637,23 @@ public sealed class RegionSelectorForm : Form
 
 	private void BeginCapture()
 	{
+		if (_selection.Width <= 0 || _selection.Height <= 0)
+		{
+			_selection = Rectangle.Empty;
+			Invalidate();
+			return;
+		}
 		try
 		{
-			ScreenGrabber.ValidateSize(SelectionOnScreen(), _settings.MaxPixels);
+			Rectangle bounds = SelectionOnScreen();
+			// 输出预算至少容纳所选的完整首屏。只调整本次会话，内存预检仍生效。
+			int pixels = checked(bounds.Width * bounds.Height);
+			if (pixels > _settings.MaxPixels)
+			{
+				_settings.MaxPixels = pixels;
+				_accumulator = new ScrollAccumulator(_settings.TrimFixedBars, pixels);
+			}
+			ScreenGrabber.ValidateSize(bounds, _settings.MaxPixels);
 		}
 		catch (Exception ex)
 		{
@@ -538,8 +670,14 @@ public sealed class RegionSelectorForm : Form
 			return;
 		}
 		_capturing = true;
+		_alignmentRejectLogs = 0;
 		_wheelRowsPerStandardStep = 0;
 		_wheelTargetReady = false;
+		ApplyManualFixedRegions();
+		_session = Guid.NewGuid().ToString("N")[..10];
+		_frameId = _referenceId = 0;
+		if (_traceCapture)
+			StartLog.Write($"session={_session} selection={_selection.Width}x{_selection.Height} dpi={DeviceDpi} manual={_fixedColumnLeft},{_manualFixedTop},{_fixedColumnRight},{_manualFixedBottom} trim={_settings.TrimFixedBars}");
 		try
 		{
 #if DEBUG
@@ -789,6 +927,7 @@ public sealed class RegionSelectorForm : Form
 		bool completed = false;
 		bool unstable = false;
 		int stableFrames = 0;
+		int unalignedStillFrames = 0;
 		bool movedSinceStart = false;
 		long idleDeadlineTicks = long.MaxValue;
 		bool captureFailureLogged = false;
@@ -801,7 +940,8 @@ public sealed class RegionSelectorForm : Form
 			{
 				long sinceWheel = Environment.TickCount64 - Interlocked.Read(ref _lastWheelInputTicks);
 				bool finishing = _finishAfterWheelQueue;
-				bool idle = finishing || sinceWheel >= NativeWheelQuietMilliseconds;
+				// 用户可能在页面开始绘制前就点了完成，仍须等最后一次滚轮输入停稳。
+				bool idle = sinceWheel >= NativeWheelQuietMilliseconds;
 				if (idle)
 				{
 					if (idleDeadlineTicks == long.MaxValue)
@@ -823,8 +963,10 @@ public sealed class RegionSelectorForm : Form
 				else
 				{
 					stableFrames = 0;
+					unalignedStillFrames = 0;
 					idleDeadlineTicks = long.MaxValue;
 				}
+				long sampleStart = Stopwatch.GetTimestamp();
 				ScreenFrame sample;
 				try
 				{
@@ -832,6 +974,8 @@ public sealed class RegionSelectorForm : Form
 				}
 				catch (Exception ex)
 				{
+					stableFrames = 0;
+					unalignedStillFrames = 0;
 					_skipped++;
 					captureFailures++;
 					if (!captureFailureLogged)
@@ -866,8 +1010,14 @@ public sealed class RegionSelectorForm : Form
 				}
 				if (alignment.Aligned)
 				{
+					unalignedStillFrames = 0;
 					if (!ApplyAlignedFrame(sample, alignment))
 					{
+						stableFrames = 0;
+						if (_gapRecoveryPending && await TryFillGapAsync(runId))
+						{
+							continue;
+						}
 						break;
 					}
 					lastAlignedTick = Environment.TickCount64;
@@ -875,7 +1025,7 @@ public sealed class RegionSelectorForm : Form
 					{
 						movedSinceStart = true;
 					}
-					if (alignment.Dh == 0)
+					if (idle && alignment.Dh == 0)
 					{
 						stableFrames++;
 					}
@@ -886,6 +1036,10 @@ public sealed class RegionSelectorForm : Form
 				}
 				else
 				{
+					TraceFrame("unaligned");
+					// 两张未对准的画面相同只能说明页面停了，不能证明与已拼内容相连。
+					stableFrames = 0;
+					_skipped++;
 					bool movingNow = false;
 					if (priorSample != null)
 					{
@@ -904,41 +1058,36 @@ public sealed class RegionSelectorForm : Form
 					}
 					if (idle && priorSample != null && !movingNow)
 					{
-						stableFrames++;
-						_missStreak = 0;
+						unalignedStillFrames++;
+						_missStreak = 1;
 						_hud?.SetTitle("正在确认最终画面…");
-						if (stableFrames >= NativeWheelStableFramesToFinish)
+						if (unalignedStillFrames >= NativeWheelMaxConsecutiveMisses)
 						{
 							completed = true;
+							StartLog.Write($"末屏已停稳，但连续 {unalignedStillFrames} 帧未对准。");
 							break;
 						}
 					}
 					else
 					{
-						stableFrames = 0;
-						_skipped++;
-						if (movingNow)
-						{
-							_missStreak = 0;
-							_hud?.SetTitle("正在跟随滚动…");
-						}
-						else
-						{
-							_missStreak++;
-							_hud?.SetTitle(AlignmentWarning);
-							if (idle && _missStreak >= NativeWheelMaxConsecutiveMisses)
-							{
-								_accumulator.MarkIncomplete();
-								AbortForIncomplete(IncompleteOnMiss);
-								break;
-							}
-						}
+						unalignedStillFrames = 0;
+						_missStreak = 1;
+						_hud?.SetTitle(movingNow ? "正在跟随滚动…" : AlignmentWarning);
 					}
 					UpdateHud();
 				}
-				await Task.Delay(alignment.Aligned && alignment.Dh != 0
-					? 2
-					: NativeWheelFastIntervalMilliseconds);
+				bool moved = alignment.Aligned && alignment.Dh != 0;
+				int pause = moved ? 2 : NativeWheelFastIntervalMilliseconds;
+				if (sinceWheel < ShortViewportBurstMilliseconds &&
+					(_accumulator.Height <= 260 || (_pane == null && _selection.Height <= 400)))
+				{
+					// Capturing, aligning and updating the HUD count towards the
+					// interval. Under load, do not add a full timer tick on top.
+					int elapsed = (int)Stopwatch.GetElapsedTime(sampleStart).TotalMilliseconds;
+					pause = moved ? 0 : Math.Max(0, ShortViewportFrameMilliseconds-elapsed);
+				}
+				if (pause > 0) await Task.Delay(pause);
+				else await Task.Yield();
 			}
 		}
 		catch (Exception ex)
@@ -964,9 +1113,7 @@ public sealed class RegionSelectorForm : Form
 		{
 			if (_accumulator.HasContent && !_accumulator.GapDetected && !_accumulator.LimitReached)
 			{
-				_completionWarning = movedSinceStart
-					? "页面在结束前仍在变化，已保存已确认的连续内容。"
-					: "未检测到有效页面滚动，已保存当前可见内容；请确认选区包含可滚动内容。";
+				_completionWarning = $"页面未停稳，仅保存已确认的 {_accumulator.Rows:N0} 行。请等待页面稳定后重试。";
 				_missStreak = 0;
 				completed = true;
 				StartLog.Write("跟随滚动等待停稳超时，保留已确认的连续内容。");
@@ -981,7 +1128,7 @@ public sealed class RegionSelectorForm : Form
 		{
 			return;
 		}
-		if (!movedSinceStart && _accumulator.Segments <= 1)
+		if (!movedSinceStart && _accumulator.Segments <= 1 && _missStreak == 0)
 		{
 			_completionWarning ??= "未检测到有效页面滚动，已保存当前可见内容；请确认选区包含可滚动内容。";
 		}
@@ -992,7 +1139,7 @@ public sealed class RegionSelectorForm : Form
 			FinishCapture();
 			return;
 		}
-		_hud?.SetTitle(_finishAfterWheelQueue ? "正在确认最终画面…" : CaptureHud.ReadyTitle);
+		_hud?.SetTitle(_missStreak > 0 ? "末屏未对准，请慢慢回滚" : CaptureHud.ReadyTitle);
 		UpdateHud();
 		AdjustTimer(moved: false);
 #if DEBUG
@@ -1192,6 +1339,15 @@ public sealed class RegionSelectorForm : Form
 					if (stepWatch.ElapsedMilliseconds >= WheelSlowStepLogMilliseconds)
 					{
 						StartLog.Write($"滚轮回放单批耗时 {stepWatch.ElapsedMilliseconds} ms（{deltas.Length} 格，队列剩余 {_wheelQueue.Count}）。");
+					}
+					if (_gapRecoveryPending)
+					{
+						if (await TryFillGapAsync(runId))
+						{
+							continue;
+						}
+						AbortForIncomplete(BuildGapMessage());
+						break;
 					}
 					if (_incompleteMessage != null || _accumulator.GapDetected)
 					{
@@ -1430,7 +1586,7 @@ public sealed class RegionSelectorForm : Form
 		}
 	}
 
-	private async void GrabOnceAsync()
+	private async Task GrabOnceAsync()
 	{
 		if (_timerGrabRunning
 			|| !_capturing
@@ -1491,10 +1647,10 @@ public sealed class RegionSelectorForm : Form
 #if DEBUG
 		if (HeadlessForTest && FrameProviderForTest != null)
 		{
-			return FrameProviderForTest();
+			return ApplyFixedColumns(FrameProviderForTest());
 		}
 #endif
-		Rectangle rect = SelectionOnScreen();
+		Rectangle rect = CaptureRect();
 		bool hideHud = NeedsHudHideForCapture();
 		if (hideHud)
 		{
@@ -1513,7 +1669,7 @@ public sealed class RegionSelectorForm : Form
 				_hud.Visible = true;
 			}
 		}
-		return screenFrame;
+		return _fixedColumnsResolved ? screenFrame : ApplyFixedColumns(screenFrame);
 	}
 
 	private bool NeedsHudHideForCapture()
@@ -1521,17 +1677,32 @@ public sealed class RegionSelectorForm : Form
 		return _hudOverlapsSelection && (_hud?.Visible ?? false) && !(_hud?.CaptureExcluded ?? false);
 	}
 
+	// 确定存在固定列带后，后续帧直接按滚动内容区域抓取，避免每帧再复制一遍大图。
+	private Rectangle CaptureRect()
+	{
+		Rectangle rect = SelectionOnScreen();
+		if (_fixedColumnsResolved)
+		{
+			int cropLeft = Math.Clamp(_fixedColumnLeft, 0, rect.Width);
+			int cropRight = Math.Clamp(_fixedColumnRight, 0, rect.Width - cropLeft);
+			rect.X += cropLeft;
+			rect.Width -= cropLeft + cropRight;
+		}
+		return rect;
+	}
+
 	private ScreenFrame RentNativeFrame(ScreenFrame? excludeA, ScreenFrame? excludeB)
 	{
-		int width = _selection.Width;
-		int height = _selection.Height;
+		Rectangle rect = CaptureRect();
+		int width = rect.Width;
+		int height = rect.Height;
 		foreach (ScreenFrame frame in _nativeFramePool)
 		{
 			if (frame.Width == width
 				&& frame.Height == height
 				&& frame != excludeA
 				&& frame != excludeB
-				&& frame != _first)
+				&& frame != _first && frame != _rawFirst && frame != _previous)
 			{
 				return frame;
 			}
@@ -1552,16 +1723,17 @@ public sealed class RegionSelectorForm : Form
 #if DEBUG
 		if (HeadlessForTest && FrameProviderForTest != null)
 		{
-			return FrameProviderForTest();
+			return ApplyFixedColumns(FrameProviderForTest());
 		}
 #endif
 		if (NeedsHudHideForCapture())
 		{
 			return CaptureFrame();
 		}
-		Rectangle rect = SelectionOnScreen();
+		Rectangle rect = CaptureRect();
 		long maxPixels = _settings.MaxPixels;
-		return await Task.Run(() => ScreenGrabber.Grab(rect, maxPixels));
+		ScreenFrame captured = await Task.Run(() => ScreenGrabber.Grab(rect, maxPixels));
+		return _fixedColumnsResolved ? captured : ApplyFixedColumns(captured);
 	}
 
 	private async Task<ScreenFrame> CaptureNativeFrameAsync(ScreenFrame? excludeA, ScreenFrame? excludeB)
@@ -1569,10 +1741,10 @@ public sealed class RegionSelectorForm : Form
 #if DEBUG
 		if (HeadlessForTest && FrameProviderForTest != null)
 		{
-			return FrameProviderForTest();
+			return ApplyFixedColumns(FrameProviderForTest());
 		}
 #endif
-		Rectangle rect = SelectionOnScreen();
+		Rectangle rect = CaptureRect();
 		long maxPixels = _settings.MaxPixels;
 		ScreenFrame target = RentNativeFrame(excludeA, excludeB);
 		if (NeedsHudHideForCapture())
@@ -1587,10 +1759,10 @@ public sealed class RegionSelectorForm : Form
 			{
 				_hud.Visible = true;
 			}
-			return target;
+			return _fixedColumnsResolved ? target : ApplyFixedColumns(target);
 		}
 		await Task.Run(() => ScreenGrabber.GrabInto(rect, maxPixels, target));
-		return target;
+		return _fixedColumnsResolved ? target : ApplyFixedColumns(target);
 	}
 
 	private async Task<(ScreenFrame? Frame, FrameAlignment Alignment)> CaptureWheelStepFrameAsync(int runId)
@@ -1605,6 +1777,8 @@ public sealed class RegionSelectorForm : Form
 		FrameAlignment noMotionAlignment = default;
 		bool lastAlignedNoMotion = false;
 		bool captureFailureLogged = false;
+		bool stabilityTimeoutLogged = false;
+		ScreenFrame? stabilityPrevious = null;
 		while (IsWheelPumpActive(runId))
 		{
 			ScreenFrame sample;
@@ -1635,6 +1809,34 @@ public sealed class RegionSelectorForm : Form
 			{
 				return (Frame: null, Alignment: default);
 			}
+			// 快速滚动时页面可能还在绘制：先确认与上一抓帧差异足够小，
+			// 否则抓到的帧内部会上下错位，配准出的位移不可信。
+			if (stabilityPrevious != null)
+			{
+				ScreenFrame stablePrevious = stabilityPrevious;
+				bool stable = await Task.Run(
+					() => FrameStitcher.IsStableEnough(stablePrevious, sample, WheelCaptureStableMedianDifference));
+				if (!IsWheelPumpActive(runId))
+				{
+					return (Frame: null, Alignment: default);
+				}
+				if (!stable)
+				{
+					stabilityPrevious = sample;
+					if (DateTime.UtcNow >= deadline)
+					{
+						if (!stabilityTimeoutLogged)
+						{
+							stabilityTimeoutLogged = true;
+							StartLog.Write("等待画面稳定超时，转入停稳重试。");
+						}
+						return (Frame: null, Alignment: default);
+					}
+					await Task.Delay(WheelStepPollMilliseconds);
+					continue;
+				}
+			}
+			stabilityPrevious = sample;
 			FrameAlignment alignment = await EstimateAlignmentAsync(sample);
 			if (!IsWheelPumpActive(runId))
 			{
@@ -1667,6 +1869,117 @@ public sealed class RegionSelectorForm : Form
 			await Task.Delay(WheelStepPollMilliseconds);
 		}
 		return (Frame: null, Alignment: default);
+	}
+
+	// 检测到两帧之间跨度超过可拼接范围时，不直接放弃：
+	// 向反方向回滚一小段（漏抓量 + 重叠余量），等停稳后重新抓帧、配准、拼接。
+	// 最多尝试 2 次，仍失败才判定不完整。
+	private async Task<bool> TryFillGapAsync(int runId)
+	{
+		if (!_gapRecoveryPending
+			|| _gapRecoveryAttempts >= MaxGapRecoveryAttempts
+			|| _gapRecoveryTotal >= MaxGapRecoveryTotal
+			|| !_accumulator.GapDetected)
+		{
+			return false;
+		}
+		int missing = _accumulator.MissingRows;
+		if (missing <= 0 || missing >= _accumulator.Height)
+		{
+			return false;
+		}
+		_gapRecoveryAttempts++;
+		_gapRecoveryTotal++;
+		_gapRecoveryPending = false;
+		// 跟随模式下用户可能还在滚动：先等滚轮静默，否则回滚会被用户的下一次滚动覆盖。
+		long sinceWheel = Environment.TickCount64 - Interlocked.Read(ref _lastWheelInputTicks);
+		if (sinceWheel < NativeWheelQuietMilliseconds && !_finishAfterWheelQueue)
+		{
+			await Task.Delay((int)(NativeWheelQuietMilliseconds - sinceWheel));
+			if (!IsWheelPumpActive(runId))
+			{
+				return false;
+			}
+		}
+		int overlapRows = Math.Max(48, _accumulator.Height / 5);
+		int rollbackRows = Math.Min(_accumulator.Height - 40, missing + overlapRows);
+		// 还没测出“每格滚轮对应行数”时用保守值，避免回滚过量把位置滚过头。
+		int rowsPerStep = _wheelRowsPerStandardStep > 0
+			? Math.Max(24, _wheelRowsPerStandardStep)
+			: WheelGapRecoveryDefaultRowsPerStep;
+		int steps = Math.Max(1, (int)Math.Ceiling(rollbackRows / (double)rowsPerStep));
+		int direction = _lastDh > 0 ? -1 : 1;
+		StartLog.Write($"自动回滚补齐：漏抓 {missing} 行，回滚约 {rollbackRows} 行（{steps} 格）。");
+		_hud?.SetTitle("检测到漏抓，正在回滚补齐…");
+		for (int index = 0; index < steps; index++)
+		{
+			if (!IsWheelPumpActive(runId))
+			{
+				return false;
+			}
+			if (!InjectQueuedWheel(direction * WheelScrollQueue.StandardWheelDelta))
+			{
+				return false;
+			}
+		}
+		var settled = await CaptureSettledFrameAsync(runId, WheelTailSettleMilliseconds, "正在确认回滚位置…");
+		if (settled.Frame == null || !IsWheelPumpActive(runId))
+		{
+			StartLog.Write("自动回滚补齐：回滚后未取得稳定画面。");
+			return false;
+		}
+		FrameAlignment alignment = await EstimateAlignmentAsync(settled.Frame);
+		if (!alignment.Aligned)
+		{
+			StartLog.Write("自动回滚补齐：回滚后仍无法配准。");
+			return false;
+		}
+		_accumulator.ClearGap();
+		if (!ApplyAlignedFrame(settled.Frame, alignment))
+		{
+			StartLog.Write("自动回滚补齐：回滚帧拼接失败。");
+			return false;
+		}
+		if (_accumulator.GapDetected)
+		{
+			StartLog.Write("自动回滚补齐：回滚后仍有跨度缺口。");
+			return false;
+		}
+		// 回滚只是把画面拉回到缺口之前；必须再正向滚回原位置，
+		// 才能把缺口那一段真正补进长图，否则长图会停在回滚处、后半段全部缺失。
+		_hud?.SetTitle("正在回到原位置…");
+		for (int index = 0; index < steps; index++)
+		{
+			if (!IsWheelPumpActive(runId))
+			{
+				return false;
+			}
+			if (!InjectQueuedWheel(-direction * WheelScrollQueue.StandardWheelDelta))
+			{
+				return false;
+			}
+		}
+		var forward = await CaptureSettledFrameAsync(runId, WheelTailSettleMilliseconds, "正在确认补齐位置…");
+		if (forward.Frame == null || !IsWheelPumpActive(runId))
+		{
+			StartLog.Write("自动回滚补齐：正向滚回后未取得稳定画面。");
+			return false;
+		}
+		FrameAlignment forwardAlignment = await EstimateAlignmentAsync(forward.Frame);
+		if (!forwardAlignment.Aligned || !ApplyAlignedFrame(forward.Frame, forwardAlignment))
+		{
+			StartLog.Write("自动回滚补齐：正向滚回后拼接失败。");
+			return false;
+		}
+		if (_accumulator.GapDetected)
+		{
+			StartLog.Write("自动回滚补齐：正向滚回后仍有跨度缺口。");
+			return false;
+		}
+		StartLog.Write("自动回滚补齐完成。");
+		// 本次补齐成功后重置次数，后续再出现缺口仍可继续补。
+		_gapRecoveryAttempts = 0;
+		return true;
 	}
 
 	private async Task<bool> RecoverWheelStepAsync(int runId, ScreenFrame? uncertainFrame)
@@ -1705,7 +2018,7 @@ public sealed class RegionSelectorForm : Form
 				}
 				return false;
 			}
-			if (HandleAlignmentMiss())
+			if (HandleAlignmentMiss(retry.Frame))
 			{
 				return false;
 			}
@@ -1947,7 +2260,7 @@ public sealed class RegionSelectorForm : Form
 		}
 		if (!alignment.Aligned)
 		{
-			HandleAlignmentMiss();
+			HandleAlignmentMiss(screenFrame);
 			return false;
 		}
 		return ApplyAlignedFrame(screenFrame, alignment);
@@ -1958,6 +2271,21 @@ public sealed class RegionSelectorForm : Form
 		_accumulator.AddFirstFrame(screenFrame);
 		_previous = screenFrame;
 		_first = screenFrame;
+		_rawFirst = screenFrame;
+		if (_manualFixedColumns)
+		{
+			// 累积器用完整首帧（填充模式），配准用裁剪后的内容区。
+			ScreenFrame cropped = FrameStitcher.CropColumnsWithPixels(
+				screenFrame,
+				_fixedColumnLeft,
+				screenFrame.Width - _fixedColumnRight);
+			_previous = cropped;
+			_first = cropped;
+			// 等第一帧实际移动后再缩小抓取范围，保留检查旧左右设置的机会。
+			_fixedColumnsResolved = false;
+		}
+		TraceFrame("first", added: _accumulator.Rows);
+		_referenceId = _frameId;
 		UpdateHud();
 		return true;
 	}
@@ -1971,6 +2299,20 @@ public sealed class RegionSelectorForm : Form
 		}
 		AbortForIncomplete(IncompleteOnGeometry);
 		return true;
+	}
+
+	private FrameAlignment CheckFirstShift(ScreenFrame previous, ScreenFrame next, FrameAlignment alignment)
+	{
+		if (_pane != null || _accumulator.Segments != 1 || !alignment.Aligned || alignment.Dh == 0)
+			return alignment;
+		if (ScrollPane.IsLocalRepaint(previous, next, alignment.Dh, alignment.FixedTopRows, alignment.FixedBottomRows))
+			return new FrameAlignment(true, 0, 0, 0);
+		if (ScrollPane.HasConflictingText(previous, next, alignment.Dh))
+		{
+			if (_traceCapture) StartLog.Write($"session={_session} 重复布局中的文字冲突，拒绝位移 {alignment.Dh}");
+			return default;
+		}
+		return alignment;
 	}
 
 	private FrameAlignment EstimateAlignment(ScreenFrame screenFrame)
@@ -1987,9 +2329,9 @@ public sealed class RegionSelectorForm : Form
 			hint,
 			wheel: false,
 			_accumulator.Cursor);
-		if (fast.Aligned)
+		if (fast.Aligned || _pane != null)
 		{
-			return fast;
+			return CheckFirstShift(_previous, screenFrame, fast);
 		}
 		(ScreenFrame alignPrev, ScreenFrame alignNext, ScreenFrame? alignFirst, _, _) =
 			FrameStitcher.PrepareAlignmentPair(_previous, screenFrame, _first, hint);
@@ -2000,18 +2342,32 @@ public sealed class RegionSelectorForm : Form
 			hint,
 			wheel: false,
 			_accumulator.Cursor);
-		return alignment.Aligned
+		return CheckFirstShift(_previous, screenFrame, alignment.Aligned
 			? alignment
-			: TryAlignmentBands(alignPrev, alignNext, alignFirst, hint, wheel: false, _accumulator.Cursor);
+			: TryAlignmentBands(alignPrev, alignNext, alignFirst, hint, wheel: false, _accumulator.Cursor));
 	}
 
 	private int EffectiveAlignmentHint()
 	{
-		if (_lastDh == 0 || _wheelDirectionHint == 0)
+		if (_lastDh != 0 && _wheelDirectionHint != 0)
+		{
+			if (DateTime.UtcNow - _lastMovementUtc > HintLifetime)
+			{
+				return 0;
+			}
+			return Math.Abs(_lastDh) * _wheelDirectionHint;
+		}
+		if (_lastDh != 0)
 		{
 			return _lastDh;
 		}
-		return Math.Abs(_lastDh) * _wheelDirectionHint;
+		if (_wheelDirectionHint != 0)
+		{
+			// 首次滚动还没有实测位移，但滚轮方向已知：给一个方向先验，
+			// 避免周期内容（表格/卡片列表）在 ±N 多解时首帧无法配准。
+			return _wheelDirectionHint * InitialDirectionHintRows;
+		}
+		return 0;
 	}
 
 	private FrameAlignment ValidateAlignment(
@@ -2031,11 +2387,16 @@ public sealed class RegionSelectorForm : Form
 			ref fixedBottom,
 			first ?? _first,
 			out string reason,
-			hint))
+			hint, _manualFixedTop, _manualFixedBottom))
 		{
-			if (TraceAlignmentRejects)
+			if (TraceAlignmentRejects || _traceCapture)
 			{
-				StartLog.Write($"丢弃撕裂/错位帧 dh={dh}：{reason}");
+				StartLog.Write($"session={_session} ref={_referenceId} hint={hint} 丢弃撕裂/错位帧 dh={dh}：{reason}");
+			}
+			else if (_alignmentRejectLogs < MaxAlignmentRejectLogs)
+			{
+				_alignmentRejectLogs++;
+				StartLog.Write($"配准拒绝 dh={dh} hint={hint}：{reason}");
 			}
 			return default;
 		}
@@ -2049,6 +2410,10 @@ public sealed class RegionSelectorForm : Form
 			return new FrameAlignment(Aligned: true, Dh: 0, FixedTopRows: 0, FixedBottomRows: 0);
 		}
 		ScreenFrame previous = _previous;
+		// Avoid an extra thread-pool round trip for identical small frames.
+		if (_pane != null && previous.Gray.Length <= 400000 && previous.Width == screenFrame.Width
+			&& previous.Height == screenFrame.Height && previous.Gray.AsSpan().SequenceEqual(screenFrame.Gray))
+			return new FrameAlignment(true, 0, _observedFixedTop, _observedFixedBottom);
 		ScreenFrame? first = _first;
 		int cursor = _accumulator.Cursor;
 		int hint = EffectiveAlignmentHint();
@@ -2061,11 +2426,11 @@ public sealed class RegionSelectorForm : Form
 				hint,
 				wheel: true,
 				cursor);
-			if (fast.Aligned
-				&& !(Math.Abs(hint) >= screenFrame.Height * 3 / 4
+			if (_pane != null || fast.Aligned
+				&& !(screenFrame.Height >= 120 && screenFrame.Width >= 32 && Math.Abs(hint) >= screenFrame.Height * 3 / 4
 					&& Math.Abs(fast.Dh) <= Math.Max(8, screenFrame.Height / 64)))
 			{
-				return fast;
+				return CheckFirstShift(previous, screenFrame, fast);
 			}
 			(ScreenFrame alignPrev, ScreenFrame alignNext, ScreenFrame? alignFirst, _, _) =
 				FrameStitcher.PrepareAlignmentPair(previous, screenFrame, first, hint);
@@ -2079,7 +2444,7 @@ public sealed class RegionSelectorForm : Form
 			FrameAlignment result = alignment.Aligned
 				? alignment
 				: TryAlignmentBands(alignPrev, alignNext, alignFirst, hint, wheel: true, cursor);
-			if (result.Aligned
+			if (result.Aligned && screenFrame.Height >= 120 && screenFrame.Width >= 32
 				&& Math.Abs(hint) >= screenFrame.Height * 3 / 4
 				&& Math.Abs(result.Dh) <= Math.Max(8, screenFrame.Height / 64))
 			{
@@ -2089,7 +2454,7 @@ public sealed class RegionSelectorForm : Form
 				}
 				return default;
 			}
-			return result;
+			return CheckFirstShift(previous, screenFrame, result);
 		});
 	}
 
@@ -2104,6 +2469,34 @@ public sealed class RegionSelectorForm : Form
 		int dh;
 		int fixedTop;
 		int fixedBottom;
+		if (ReferenceEquals(alignPrev, _previous) && alignPrev.Width == alignNext.Width && alignPrev.Height == alignNext.Height
+			&& alignPrev.Gray.AsSpan().SequenceEqual(alignNext.Gray))
+			return new FrameAlignment(true, 0, _observedFixedTop, _observedFixedBottom);
+		if (_pane is { } pane && alignPrev.Width == pane.Width)
+		{
+			bool relative = pane.TryShift(alignPrev, alignNext, out dh);
+			if (relative && (dh == 0 || (dh > 0 ? cursor == _accumulator.MaxCursor : cursor == _accumulator.MinCursor)))
+				return new FrameAlignment(true, dh, pane.Top, pane.Bottom);
+			if (_accumulator.TryRelocate(alignNext, relative ? cursor + dh : null, out dh))
+			{
+				if (_traceCapture) StartLog.Write($"session={_session} 历史正文定位 {cursor} → {cursor + dh}");
+				return new FrameAlignment(true, dh, pane.Top, pane.Bottom);
+			}
+			// 已经识别了正文边界，不能用局部列带的相似度覆盖整屏核对失败的结果。
+			return default;
+		}
+		if (alignPrev.Height < 120 || alignPrev.Width < 32)
+		{
+			if (FrameStitcher.TrySmallShift(alignPrev, alignNext, out dh))
+				return new FrameAlignment(true, dh, 0, 0);
+			if (alignPrev.Height < 24) return default;
+		}
+		if ((_manualFixedTop > 0 || _manualFixedBottom > 0) && _accumulator.Segments == 1
+			&& FrameStitcher.TryExactTextShift(alignPrev, alignNext, 0, 0, out dh, out fixedTop, out fixedBottom))
+			return new FrameAlignment(true, dh, fixedTop, fixedBottom);
+		if (FrameStitcher.TryExactTextShift(alignPrev, alignNext, _manualFixedTop, _manualFixedBottom,
+			out dh, out fixedTop, out fixedBottom))
+			return new FrameAlignment(true, dh, fixedTop, fixedBottom);
 		if (wheel
 			&& hint != 0
 			&& FrameStitcher.TryEstimateOffsetForWheel(
@@ -2116,21 +2509,14 @@ public sealed class RegionSelectorForm : Form
 				hint,
 				WheelFastSearchRange(hint)))
 		{
-			FrameAlignment hintedAlignment = ValidateAlignment(
-				alignPrev,
-				alignNext,
-				hint,
-				fixedTop,
-				fixedBottom,
-				alignFirst,
-				hint);
-			if (hintedAlignment.Aligned)
+			if (dh == 0)
 			{
-				return hintedAlignment;
+				// 快路径已判定画面静止：必须按实测 0 位移处理。
+				// 若用 hint 顶替，会在“滚动尚未绘制”的帧上重复追加已有内容。
+				return new FrameAlignment(Aligned: true, Dh: 0, FixedTopRows: fixedTop, FixedBottomRows: fixedBottom);
 			}
-			FrameAlignment fastAlignment = dh == 0
-				? default
-				: ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, hint);
+			// 速度变化时 hint 可能仍能通过宽松的接缝检查，只提交图像配准得到的候选。
+			FrameAlignment fastAlignment = ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, 0);
 			if (fastAlignment.Aligned && fastScore <= WheelFastTrustScore)
 			{
 				return fastAlignment;
@@ -2151,7 +2537,7 @@ public sealed class RegionSelectorForm : Form
 					visualTop,
 					visualBottom,
 					alignFirst,
-					hint);
+					0);
 				if (visualAlignment.Aligned)
 				{
 					return visualAlignment;
@@ -2197,7 +2583,7 @@ public sealed class RegionSelectorForm : Form
 		if (hint != 0
 			&& FrameStitcher.TryEstimateOffset(alignPrev, alignNext, out dh, out double _, out fixedTop, out fixedBottom, 0))
 		{
-			FrameAlignment visualAlignment = ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, hint);
+			FrameAlignment visualAlignment = ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, 0);
 			if (visualAlignment.Aligned)
 			{
 				return visualAlignment;
@@ -2206,7 +2592,7 @@ public sealed class RegionSelectorForm : Form
 		if (alignFirst != null
 			&& FrameStitcher.TryEstimateRelativeOffset(alignFirst, alignNext, cursor, out dh, out double _, out fixedTop, out fixedBottom))
 		{
-			return ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, hint);
+			return ValidateAlignment(alignPrev, alignNext, dh, fixedTop, fixedBottom, alignFirst, 0);
 		}
 		return default;
 	}
@@ -2262,7 +2648,80 @@ public sealed class RegionSelectorForm : Form
 		{
 			return AddFirstFrame(screenFrame);
 		}
-		_missStreak = 0;
+		if (dh == 0 && _accumulator.Segments == 1)
+		{
+			_missStreak = 0;
+			return true;
+		}
+		if (_pane == null && dh != 0 && _fixedColumnsResolved && !_accumulator.TrimApplied && fixedTop == 0 && fixedBottom == 0)
+		{
+			// 滚动刚开始的第一帧，对齐常常还看不出固定栏（fixedTop/Bottom 都是 0）。
+			// 这里用首帧和当前帧补测一次，避免固定栏被当成滚动内容永久拼进长图。
+			ScreenFrame probeFirst = _first!;
+			bool detected = FrameStitcher.TryDetectFixedRows(
+				probeFirst,
+				screenFrame,
+				out int detectedTop,
+				out int detectedBottom,
+				out string detectedReason);
+			if (detected) StartLog.Write($"固定行补测：{detectedReason} 顶/底={detectedTop}/{detectedBottom} 探针={probeFirst.Width}×{probeFirst.Height} 当前={screenFrame.Width}×{screenFrame.Height}");
+			if (detected)
+			{
+				fixedTop = detectedTop;
+				fixedBottom = detectedBottom;
+			}
+		}
+		// 切换选区后，旧固定栏可能覆盖正文。只调整本次会话，必要时按新边界回放。
+		void VerifyInset(ref int manual, ref int observed, ref int current, bool bottom)
+		{
+			if (manual == 0) return;
+			int verified = FrameStitcher.CheckFixedBand(_previous, screenFrame, dh, manual, bottom);
+			if (current > 0 && Math.Abs(current - manual) == 1 && verified == manual)
+				verified = current;
+			if (verified == manual) return;
+			StartLog.Write($"检测到固定区域随正文滚动，本次修正{(bottom ? "底" : "顶")}部 {manual} → {verified}");
+			manual = 0;
+			observed = current = verified;
+		}
+		int previousTop = _observedFixedTop, previousBottom = _observedFixedBottom;
+		VerifyInset(ref _manualFixedTop, ref _observedFixedTop, ref fixedTop, false);
+		VerifyInset(ref _manualFixedBottom, ref _observedFixedBottom, ref fixedBottom, true);
+		// 手动值只覆盖填了的方向（>0）；填 0 的方向继续用自动识别。
+		// 之前这里把两个方向一起覆盖，导致「只填了顶部」时底部输入框不再被识别、当成内容拼进去。
+		if (_manualFixedTop > 0)
+		{
+			fixedTop = _manualFixedTop;
+		}
+		if (_manualFixedBottom > 0)
+		{
+			fixedBottom = _manualFixedBottom;
+		}
+		fixedTop = Math.Max(_observedFixedTop, fixedTop);
+		fixedBottom = Math.Max(_observedFixedBottom, fixedBottom);
+		if (_pane != null)
+		{
+			fixedTop = _pane.Top;
+			fixedBottom = _pane.Bottom;
+		}
+		int visibleContentRows = screenFrame.Height - Math.Max(0, fixedTop) - Math.Max(0, fixedBottom);
+		if (visibleContentRows < 2)
+		{
+			fixedTop = previousTop;
+			fixedBottom = previousBottom;
+		}
+		if (fixedTop != previousTop || fixedBottom != previousBottom)
+		{
+			if (_accumulator.Segments > 1 && !RebuildCaptureFrames(fixedTop, fixedBottom))
+			{
+				AbortForIncomplete("固定栏高度改变，无法连续拼接。请扩大选区或在托盘「固定区域」中指定高度后重试。");
+				return false;
+			}
+			_accumulator.ApplyFixedInsets(fixedTop, fixedBottom);
+			_observedFixedTop = fixedTop;
+			_observedFixedBottom = fixedBottom;
+		}
+		int rowsBefore = _accumulator.Rows;
+		int target = _accumulator.Cursor + dh;
 		bool pushed = _accumulator.Push(screenFrame, dh, fixedTop, fixedBottom);
 		if (_accumulator.GeometryChanged)
 		{
@@ -2273,39 +2732,186 @@ public sealed class RegionSelectorForm : Form
 		if (_accumulator.LimitReached)
 		{
 			_skipped++;
-			AbortForIncomplete(IncompleteOnLimit);
+			TraceFrame("limit", dh, _accumulator.Rows - rowsBefore);
+			// 尺寸上限是明确的截断：保存已确认的连续内容并醒目标注，而不是整单丢弃。
+			_completionWarning = AppendWarning(_completionWarning, $"已达长图尺寸上限，仅保存已确认的 {_accumulator.Rows:N0} 行。请分段截图或提高像素上限。");
+			StartLog.Write($"已达长图尺寸上限，保存已确认的 {_accumulator.Rows} 行。");
+			_hud?.SetBusy("已达尺寸上限，正在保存已确认内容…");
+			_finishSettlementVerified = true;
+			FinishCapture();
 			return false;
 		}
 		if (_accumulator.GapDetected)
 		{
 			_skipped++;
+			TraceFrame("gap", dh);
+			int missingRows = _accumulator.MissingRows;
+			if (!_gapRecoveryPending
+				&& _gapRecoveryAttempts < MaxGapRecoveryAttempts
+				&& missingRows > 0
+				&& missingRows < _accumulator.Height)
+			{
+				_gapRecoveryPending = true;
+				StartLog.Write($"检测到漏抓 {missingRows} 行，准备自动回滚补齐。");
+				return false;
+			}
 			AbortForIncomplete(BuildGapMessage());
 			return false;
 		}
-		if (!pushed && _accumulator.OverlapLost)
+		if (_accumulator.Cursor != target)
 		{
-			_skipped++;
+			HandleAlignmentMiss();
+			return false;
+		}
+		_missStreak = 0;
+		if (pushed)
+		{
+			_history.Record(screenFrame, target, _fixedColumnLeft);
+			if (_fixedColumnLeft > 0 && _fixedColumnRight > 0) _fixedColumnsResolved = true;
 		}
 		_hud?.SetTitle(_finishAfterWheelQueue ? "正在确认最终画面…" : CaptureHud.ReadyTitle);
 		if (dh != 0)
 		{
-			_lastDh = dh;
+			// 微小位移帧（延迟绘制/零进展）不作为后续帧的位移提示，
+			// 否则 hint 会被拉成 1～2 行，跨度校验形同虚设，错误帧会被连续接受。
+			if (Math.Abs(dh) >= MinHintShiftRows)
+			{
+				_lastDh = dh;
+			}
 			_lastMovementUtc = DateTime.UtcNow;
 		}
+		if (dh != 0 && _alignmentAcceptLogs < MaxAlignmentAcceptLogs)
+		{
+			_alignmentAcceptLogs++;
+			double repeat = FrameStitcher.MeasureSeamRepeat(_previous, screenFrame, dh);
+			string action = pushed ? "新增内容" : "回到已覆盖区域";
+			StartLog.Write($"{action} dh={dh} 位置={target} 范围=[{_accumulator.MinCursor},{_accumulator.MaxCursor}] 接缝重复度={repeat:F1} 固定顶底={fixedTop}/{fixedBottom}");
+		}
+		TraceFrame(pushed ? "extended" : dh == 0 ? "stationary" : "revisited", dh, _accumulator.Rows - rowsBefore);
+		_referenceId = _frameId;
 		_previous = screenFrame;
 		UpdateHud();
 		AdjustTimer(moved: dh != 0 && pushed);
 		return true;
 	}
 
+	private ScreenFrame ApplyFixedColumns(ScreenFrame screenFrame)
+	{
+		if (_rawFirst == null || screenFrame.Width != _rawFirst.Width || screenFrame.Height != _rawFirst.Height)
+			return screenFrame;
+		if (!_fixedColumnsResolved && _accumulator.Segments == 1 && _fixedColumnLeft + _fixedColumnRight == 0
+			&& ScrollPane.Detect(_rawFirst, screenFrame) is { } pane)
+		{
+			_pane = pane;
+			_fixedColumnLeft = pane.Left;
+			_fixedColumnRight = pane.Right;
+			_fixedColumnsResolved = true;
+			_manualFixedTop = _manualFixedBottom = 0;
+			_accumulator.ExtendColumnFill(pane.Left, pane.Right);
+			_accumulator.SetScrollPane(pane);
+			_first = _previous = FrameStitcher.CropColumnsWithPixels(_rawFirst, pane.Left, screenFrame.Width - pane.Right);
+			if (pane.Left + pane.Right + pane.DividerWidth > 0)
+				_fixedColumnsMessage = $"固定面板只显示一次（左 {pane.Left} px、右 {pane.Right} px、中间 {pane.DividerWidth} px）。";
+			StartLog.Write($"滚动区域已核对：{pane}");
+		}
+		if (_manualFixedColumns && !_fixedColumnsResolved && _accumulator.Segments == 1)
+			CheckManualColumns(screenFrame);
+		if (!_fixedColumnsResolved && screenFrame.Width >= 120 && screenFrame.Height >= 120)
+		{
+			_fixedColumnProbeAttempts++;
+			// 慢滚时保持探测。长会话降低频率，避免每次采样都扫描全宽。
+			if (_accumulator.Segments <= 12 || _fixedColumnProbeAttempts <= 16 || _fixedColumnProbeAttempts % 6 == 0)
+				ProbeFixedColumns(screenFrame);
+		}
+		return FrameStitcher.CropColumnsWithPixels(screenFrame, _fixedColumnLeft, screenFrame.Width - _fixedColumnRight);
+	}
+
+	private void CheckManualColumns(ScreenFrame frame)
+	{
+		ScreenFrame first = _rawFirst!;
+		int w = first.Width, h = first.Height;
+		bool HasChangingContent(int start, int end)
+		{
+			// 不把窄滚动条的滑块或局部光标闪烁当作正文。
+			if (end - start < 24) return false;
+			int firstRow = -1, rows = 0;
+			for (int y = 0; y < h; y += Math.Max(1, h / 240))
+			{
+				int changes = 0;
+				for (int x = start; x < end; x += 2)
+					if (Math.Abs(first.Gray[y * w + x] - frame.Gray[y * w + x]) > 12 && ++changes >= 6) break;
+				if (changes < 6) continue;
+				if (firstRow == -1) firstRow = y;
+				if (++rows >= 6 && y - firstRow >= h / 6) return true;
+			}
+			return false;
+		}
+
+		int left = HasChangingContent(0, _fixedColumnLeft) ? 0 : _fixedColumnLeft;
+		int right = HasChangingContent(w - _fixedColumnRight, w) ? 0 : _fixedColumnRight;
+		if (left == _fixedColumnLeft && right == _fixedColumnRight) return;
+		StartLog.Write($"旧侧栏包含变化内容，本次调整左右固定区域为 {left}/{right}。");
+		_fixedColumnLeft = left;
+		_fixedColumnRight = right;
+		_manualFixedColumns = left + right > 0;
+		_fixedColumnsMessage = _manualFixedColumns ? $"左右固定区域（左 {left} px、右 {right} px）仅保留首屏。" : null;
+		_accumulator = new ScrollAccumulator(_settings.TrimFixedBars, _settings.MaxPixels);
+		if (_manualFixedColumns) _accumulator.SetColumnFill(left, right);
+		_accumulator.AddFirstFrame(first);
+		_first = _previous = FrameStitcher.CropColumnsWithPixels(first, left, w - right);
+	}
+
+	private void ProbeFixedColumns(ScreenFrame frame)
+	{
+		if (_rawFirst == null || _first == null || _previous == null) return;
+		int top = Math.Max(_manualFixedTop, _observedFixedTop);
+		int bottom = Math.Max(_manualFixedBottom, _observedFixedBottom);
+		if (!FrameStitcher.TryDetectFixedColumns(_rawFirst, frame, out int left, out int right, out string reason, out bool sparse, top, bottom))
+		{
+			if (_fixedColumnProbeAttempts <= 4)
+				StartLog.Write($"固定列未命中：{reason} 选区={frame.Width}×{frame.Height} 顶底={top}/{bottom}");
+			return;
+		}
+		if (sparse)
+		{
+			if (_panelCandidate is not { } last || last.Left != left || last.Right != right)
+			{
+				_panelCandidate = (left, right, _accumulator.Cursor);
+				return;
+			}
+			if (last.Cursor == _accumulator.Cursor) return;
+		}
+		else
+		{
+			FrameStitcher.RefineFixedColumnEdges(_rawFirst, frame, ref left, ref right, top, bottom);
+		}
+		if (_fixedColumnLeft > 0) left = _fixedColumnLeft;
+		if (_fixedColumnRight > 0) right = _fixedColumnRight;
+		if (left + right <= _fixedColumnLeft + _fixedColumnRight || frame.Width - left - right < 32) return;
+		// 保留当前参考帧和绝对位置，尤其是刚刚回滚至已覆盖区时。
+		int from = left - _fixedColumnLeft;
+		int to = _previous.Width - (right - _fixedColumnRight);
+		var first = FrameStitcher.CropColumnsWithPixels(_rawFirst, left, frame.Width - right);
+		var previous = _previous == _first ? first : FrameStitcher.CropColumnsWithPixels(_previous, from, to);
+		_accumulator.ExtendColumnFill(left, right);
+		_first = first;
+		_previous = previous;
+		_fixedColumnLeft = left;
+		_fixedColumnRight = right;
+		_fixedColumnsResolved = true;
+		_fixedColumnsMessage = $"左右固定区域（左 {left} px、右 {right} px）仅保留首屏，其余行对应区域留白。";
+		StartLog.Write(_fixedColumnsMessage);
+	}
+
 	private bool HandleAlignmentMiss(ScreenFrame? screenFrame = null, bool ignoreDynamicOnly = false)
 	{
+		TraceFrame("unaligned");
 		_skipped++;
-		if (ignoreDynamicOnly
-			&& screenFrame != null
+		if (screenFrame != null
 			&& _previous != null
 			&& FrameStitcher.IsNearlyStatic(_previous, screenFrame, out double _))
 		{
+			_missStreak = 0;
 			UpdateHud();
 			AdjustTimer(moved: false);
 			return false;
@@ -2329,6 +2935,7 @@ public sealed class RegionSelectorForm : Form
 		{
 			return;
 		}
+		bool finishRequested = _finishAfterWheelQueue && _accumulator.HasContent;
 		_incompleteMessage = message;
 		_accumulator.MarkIncomplete();
 		ResetWheelQueueState();
@@ -2337,8 +2944,10 @@ public sealed class RegionSelectorForm : Form
 		_capturing = false;
 		CloseGuide();
 		UpdateHud();
-		_hud?.SetIncomplete(message);
+		_hud?.SetIncomplete(message, _accumulator.Rows);
 		StartLog.Write("截图内容不完整：" + message);
+		StartLog.Write($"失败上下文：hint={EffectiveAlignmentHint()} lastDh={_lastDh} miss={_missStreak} 选区={_accumulator.Width}x{_accumulator.Height} 已抓行={_accumulator.Rows} 光标={_accumulator.Cursor} 上限={_accumulator.LimitReached}");
+		if (finishRequested) FinishCapture();
 	}
 
 	private string BuildGapMessage()
@@ -2356,7 +2965,16 @@ public sealed class RegionSelectorForm : Form
 		{
 			return _incompleteMessage;
 		}
-		return _accumulator.LimitReached ? IncompleteOnLimit : BuildGapMessage();
+		return _accumulator.LimitReached ? BuildLimitMessage() : BuildGapMessage();
+	}
+
+	private string BuildLimitMessage()
+	{
+		if (!_accumulator.HasContent)
+		{
+			return IncompleteOnLimit;
+		}
+		return $"已达长图尺寸上限（当前选区宽 {_accumulator.Width} 像素，最多约 {_accumulator.RowLimitForMessage:N0} 行）；继续滚动会丢失后续内容，本次未保存长图。请提高上限、缩小选区或分段截图后重试。";
 	}
 
 	private bool TryRealignToFirst(ScreenFrame frame, out int dh, out int fixedTop, out int fixedBottom)
@@ -2399,25 +3017,75 @@ public sealed class RegionSelectorForm : Form
 		}
 	}
 
+	// 自动识别不可靠时，用户可以在设置里直接填固定区域的像素。
+	// 在抓首帧之前应用：左右列立刻进入填充模式，顶部/底部高度在后续每帧使用。
+	private void ApplyManualFixedRegions()
+	{
+		int left = Math.Max(0, _settings.FixedLeft);
+		int right = Math.Max(0, _settings.FixedRight);
+		_manualFixedTop = Math.Max(0, _settings.FixedTop);
+		_manualFixedBottom = Math.Max(0, _settings.FixedBottom);
+		// 旧选区保存的像素值未必适合新窗口。仅对本次选区中放不下的方向改用自动识别。
+		if (left + right > 0 && _selection.Width - left - right < 32)
+		{
+			StartLog.Write($"选区宽 {_selection.Width}，本次忽略固定左右 {left}/{right}，改用自动识别。");
+			left = right = 0;
+		}
+		if (_manualFixedTop + _manualFixedBottom > 0 && _selection.Height - _manualFixedTop - _manualFixedBottom < 120)
+		{
+			StartLog.Write($"选区高 {_selection.Height}，本次忽略固定顶底 {_manualFixedTop}/{_manualFixedBottom}，改用自动识别。");
+			_manualFixedTop = _manualFixedBottom = 0;
+		}
+		if (left > 0 || right > 0)
+		{
+			_accumulator.SetColumnFill(left, right);
+			_manualFixedColumns = true;
+			_fixedColumnLeft = left;
+			_fixedColumnRight = right;
+			_fixedColumnsMessage = $"已按设置固定左右区域（左 {left} px、右 {right} px）：长图顶部保留完整一屏（含固定区域），其余部分只拼接滚动内容。";
+			StartLog.Write(_fixedColumnsMessage);
+		}
+		if (_manualFixedTop > 0 || _manualFixedBottom > 0)
+		{
+			StartLog.Write($"已按设置固定顶/底区域（顶 {_manualFixedTop} px、底 {_manualFixedBottom} px）。");
+		}
+	}
+
+	private bool RebuildCaptureFrames(int fixedTop, int fixedBottom)
+	{
+		if (_rawFirst == null) return false;
+		var rebuilt = new ScrollAccumulator(_settings.TrimFixedBars, _settings.MaxPixels);
+		if (_fixedColumnLeft + _fixedColumnRight > 0)
+			rebuilt.SetColumnFill(_fixedColumnLeft, _fixedColumnRight);
+		rebuilt.AddFirstFrame(_rawFirst);
+		rebuilt.ApplyFixedInsets(fixedTop, fixedBottom);
+		bool ok = _history.TryReplay(rebuilt, _accumulator, _fixedColumnLeft, _fixedColumnRight);
+		StartLog.Write($"session={_session} 固定行重建 顶/底={fixedTop}/{fixedBottom} 帧={_history.Count} 范围=[{_accumulator.MinCursor},{_accumulator.MaxCursor}]→[{rebuilt.MinCursor},{rebuilt.MaxCursor}] 位置={rebuilt.Cursor} 成功={ok}");
+		if (ok) _accumulator = rebuilt;
+		return ok;
+	}
+
 	private void UpdateHud()
 	{
-		_hud?.UpdateStatus(_accumulator.Segments, _accumulator.Rows, _skipped, _accumulator.LimitReached);
+		long remainingRows = _accumulator.HasContent ? _accumulator.RemainingRows : long.MaxValue;
+		_hud?.UpdateStatus(_accumulator.Segments, _accumulator.Rows, _skipped, _accumulator.LimitReached, remainingRows);
 	}
 
 	public async void FinishCapture()
 	{
-		if (_finishStarted || _finishAfterWheelQueue)
+		// 尺寸截断由提交帧的代码同步触发，此时采集循环尚未退出，不能再等待该循环。
+		if (_finishStarted || (_finishAfterWheelQueue && !_accumulator.LimitReached))
 		{
 			return;
 		}
-		if (_nativeWheelCaptureRunning)
+		if (_nativeWheelCaptureRunning && !_accumulator.LimitReached)
 		{
 			_finishAfterWheelQueue = true;
 			_timer.Stop();
 			_hud?.SetTitle("正在确认最终画面…");
 			return;
 		}
-		if (_wheelPumpRunning || _wheelQueue.Count > 0)
+		if ((_wheelPumpRunning || _wheelQueue.Count > 0) && !_accumulator.LimitReached)
 		{
 			_finishAfterWheelQueue = true;
 			_timer.Stop();
@@ -2429,7 +3097,6 @@ public sealed class RegionSelectorForm : Form
 			return;
 		}
 		if (_capturing
-			&& _missStreak == 0
 			&& _incompleteMessage == null
 			&& !_accumulator.GapDetected
 			&& !_accumulator.LimitReached
@@ -2442,7 +3109,6 @@ public sealed class RegionSelectorForm : Form
 			{
 				if (!QueueNativeWheelCapture())
 				{
-					_finishAfterWheelQueue = false;
 					QueueWheelPump();
 				}
 			}
@@ -2458,18 +3124,32 @@ public sealed class RegionSelectorForm : Form
 		UninstallMouseHook();
 		_timer.Stop();
 		CloseGuide();
-		if (_missStreak > 0 && _incompleteMessage == null)
+		if (_missStreak > 0 && _incompleteMessage == null && !_accumulator.LimitReached)
 		{
-			_incompleteMessage = IncompleteOnUnresolvedMiss;
-			_accumulator.MarkIncomplete();
+			if (_accumulator.HasContent && !_accumulator.GapDetected && !_accumulator.LimitReached)
+			{
+				_completionWarning = $"最后一屏未能对准，仅保存已确认的 {_accumulator.Rows:N0} 行。请扩大选区或减慢滚动速度后重试。";
+				StartLog.Write("结束前最后一屏未能确认，按已确认内容保存。");
+				_missStreak = 0;
+			}
+			else
+			{
+				_incompleteMessage = IncompleteOnUnresolvedMiss;
+				_accumulator.MarkIncomplete();
+				StartLog.Write("结束前仍未确认拼接位置，且没有可保存的连续内容。");
+			}
 		}
-		if (_incompleteMessage != null || _accumulator.GapDetected || _accumulator.LimitReached)
+		if (_incompleteMessage != null || _accumulator.GapDetected)
 		{
-			Complete(CaptureResult.Failed(BuildCurrentIncompleteMessage(), _accumulator.LimitReached));
-			Close();
-			return;
+			if (!_accumulator.HasContent || SuppressOutputForTest)
+			{
+				Complete(CaptureResult.Failed(BuildCurrentIncompleteMessage(), _accumulator.LimitReached));
+				Close();
+				return;
+			}
+			_completionWarning = $"滚动中断，仅保存已确认的 {_accumulator.Rows:N0} 行。";
 		}
-		if (!_capturing)
+		else if (!_capturing)
 		{
 			Complete(CaptureResult.Cancelled());
 			Close();
@@ -2482,7 +3162,9 @@ public sealed class RegionSelectorForm : Form
 			Close();
 			return;
 		}
-		_hud?.SetBusy("正在导出长图…");
+		_history.Clear();
+		bool partial = _accumulator.LimitReached || !string.IsNullOrEmpty(_completionWarning);
+		_hud?.SetBusy(partial ? "正在保存已确认的部分…" : "正在导出长图…");
 		Bitmap? bitmap = null;
 		try
 		{
@@ -2492,7 +3174,7 @@ public sealed class RegionSelectorForm : Form
 			(bitmap, path, warning) = await Task.Run(() =>
 			{
 				string folder = CaptureStorage.ResolveOutputFolder(_settings, out string? folderWarning);
-				string saved = CaptureStorage.Save(bitmap, _settings, DateTime.Now, folder);
+				string saved = CaptureStorage.Save(bitmap, _settings, DateTime.Now, folder, partial);
 				return (bitmap, saved, folderWarning);
 			});
 			bool copied = false;
@@ -2522,7 +3204,13 @@ public sealed class RegionSelectorForm : Form
 			{
 				warning = AppendWarning(warning, _completionWarning);
 			}
-			CaptureResult result = new CaptureResult(CaptureResultStatus.Completed, path, path != null, copied, _accumulator.LimitReached, opened, warning);
+			if (!string.IsNullOrEmpty(_fixedColumnsMessage))
+			{
+				warning = AppendWarning(warning, _fixedColumnsMessage);
+			}
+			var status = partial ? CaptureResultStatus.Partial : CaptureResultStatus.Completed;
+			CaptureResult result = new CaptureResult(status, path, path != null, copied, _accumulator.LimitReached, opened, warning);
+			StartLog.Write($"已保存：状态={status} 段={_accumulator.Segments} 行={_accumulator.Rows} 拒绝={_alignmentRejectLogs} 接受诊断={_alignmentAcceptLogs} 固定裁剪={_fixedColumnLeft}/{_fixedColumnRight} 原因={_completionWarning}");
 			Complete(result);
 			Close();
 		}
@@ -2558,7 +3246,7 @@ public sealed class RegionSelectorForm : Form
 		{
 			return;
 		}
-		if (_incompleteMessage != null || _accumulator.GapDetected || _accumulator.LimitReached)
+		if (!_accumulator.HasContent && (_incompleteMessage != null || _accumulator.GapDetected || _accumulator.LimitReached))
 		{
 			FinishCapture();
 			return;
@@ -2580,6 +3268,8 @@ public sealed class RegionSelectorForm : Form
 			return;
 		}
 		_resultRaised = true;
+		if (_traceCapture)
+			StartLog.Write($"session={_session} status={result.Status} size={_accumulator.Width}x{_accumulator.Rows} gap={_accumulator.GapDetected} limit={result.LimitReached}");
 		try
 		{
 			CaptureFinished?.Invoke(this, result);
@@ -2595,7 +3285,7 @@ public sealed class RegionSelectorForm : Form
 		if (e.KeyCode == Keys.Escape)
 		{
 			e.Handled = true;
-			if (_capturing)
+			if (_capturing || _accumulator.HasContent)
 			{
 				CancelCapture();
 			}
@@ -2605,7 +3295,7 @@ public sealed class RegionSelectorForm : Form
 			}
 			return;
 		}
-		if (e.KeyCode == Keys.Return && _capturing)
+		if (e.KeyCode == Keys.Return && (_capturing || _accumulator.HasContent))
 		{
 			e.Handled = true;
 			FinishCapture();

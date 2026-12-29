@@ -182,6 +182,14 @@ public sealed class SettingsForm : HotkeyHostForm
 
 	internal nint CaptureButtonHandleForTest => _btnCaptureNow.Handle;
 
+#if DEBUG
+	internal AppSettings CheckFixedSettingsForTest(AppSettings next)
+	{
+		CopySettingsFrom(next);
+		return ReadSettingsFromControls();
+	}
+#endif
+
 	internal void BuildAllTabsForTest()
 	{
 		EnsureAllTabsBuilt();
@@ -589,6 +597,7 @@ public sealed class SettingsForm : HotkeyHostForm
 			Margin = Padding.Empty,
 			BackColor = Color.Transparent
 		};
+		row.Controls.Add(CreateToolLink("固定区域", ShowFixedRegionDialog));
 		row.Controls.Add(CreateToolLink("打开目录", OpenOutputFolder));
 		row.Controls.Add(CreateToolLink("清除日志", ClearLogs));
 		row.Controls.Add(CreateToolLink("经典模式", ApplyClassicMode));
@@ -887,7 +896,7 @@ public sealed class SettingsForm : HotkeyHostForm
 		_chkTrayNotifications.Checked = _settings.ShowTrayNotifications;
 	}
 
-	private void SaveSettingsFromControls(bool showConfirmation)
+	private AppSettings ReadSettingsFromControls()
 	{
 		EnsureAllTabsBuilt();
 		AppSettings next = _settings.Clone();
@@ -904,6 +913,12 @@ public sealed class SettingsForm : HotkeyHostForm
 		next.ExcludeHudFromCapture = _chkExcludeHud.Checked;
 		next.CloseToTray = _chkCloseToTray.Checked;
 		next.ShowTrayNotifications = _chkTrayNotifications.Checked;
+		return next;
+	}
+
+	private void SaveSettingsFromControls(bool showConfirmation)
+	{
+		AppSettings next = ReadSettingsFromControls();
 		if (!AppSettings.Save(next, out string? error))
 		{
 			SetStatus("保存设置失败：" + error, StatusKind.Error);
@@ -931,6 +946,10 @@ public sealed class SettingsForm : HotkeyHostForm
 		_settings.ExcludeHudFromCapture = next.ExcludeHudFromCapture;
 		_settings.CloseToTray = next.CloseToTray;
 		_settings.ShowTrayNotifications = next.ShowTrayNotifications;
+		_settings.FixedLeft = next.FixedLeft;
+		_settings.FixedRight = next.FixedRight;
+		_settings.FixedTop = next.FixedTop;
+		_settings.FixedBottom = next.FixedBottom;
 	}
 
 	private void BrowseFolder()
@@ -1025,6 +1044,27 @@ public sealed class SettingsForm : HotkeyHostForm
 		SetStatus("已恢复默认值", StatusKind.Ok);
 	}
 
+	private void ShowFixedRegionDialog()
+	{
+		using FixedRegionDialog dialog = new FixedRegionDialog(_settings);
+		if (dialog.ShowDialog(Visible ? this : null) != DialogResult.OK)
+		{
+			return;
+		}
+		AppSettings next = _settings.Clone();
+		next.FixedLeft = dialog.FixedLeft;
+		next.FixedRight = dialog.FixedRight;
+		next.FixedTop = dialog.FixedTop;
+		next.FixedBottom = dialog.FixedBottom;
+		if (!AppSettings.Save(next, out string? error))
+		{
+			MessageBox.Show("保存固定区域设置失败：" + error, "LongShot", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+			return;
+		}
+		CopySettingsFrom(next);
+		SetStatus("固定区域已保存，下次截图生效。", StatusKind.Ok);
+	}
+
 	private void BuildTray()
 	{
 		if (_trayReady)
@@ -1040,9 +1080,11 @@ public sealed class SettingsForm : HotkeyHostForm
 		_mnuOpenLast.Click += (object? _, EventArgs _) => OpenLastImage();
 		ToolStripMenuItem settings = new ToolStripMenuItem("设置");
 		settings.Click += (object? _, EventArgs _) => ShowSettingsFromTray();
+		ToolStripMenuItem fixedRegion = new ToolStripMenuItem("固定区域…");
+		fixedRegion.Click += (object? _, EventArgs _) => ShowFixedRegionDialog();
 		ToolStripMenuItem exit = new ToolStripMenuItem("退出 LongShot");
 		exit.Click += (object? _, EventArgs _) => ExitApplication();
-		_trayMenu.Items.AddRange(new ToolStripItem[5] { _mnuCapture, _mnuPause, _mnuOpenLast, settings, exit });
+		_trayMenu.Items.AddRange(new ToolStripItem[6] { _mnuCapture, _mnuPause, _mnuOpenLast, fixedRegion, settings, exit });
 		_trayMenu.Opening += (object? _, System.ComponentModel.CancelEventArgs _) => UpdateTrayState();
 		_trayIcon.Icon = AppIcon.Value;
 		_trayIcon.Text = "LongShot 滚动截图";
@@ -1469,7 +1511,8 @@ public sealed class SettingsForm : HotkeyHostForm
 
 	private void OnCaptureFinished(object? sender, CaptureResult result)
 	{
-		if (result.IsSuccess)
+		bool partial = result.Status == CaptureResultStatus.Partial;
+		if (result.IsSuccess || partial)
 		{
 			string details;
 			if (result.Saved && result.FilePath != null)
@@ -1491,18 +1534,20 @@ public sealed class SettingsForm : HotkeyHostForm
 			{
 				details += "（已复制）";
 			}
-			if (result.LimitReached)
+			if (partial)
 			{
-				details += "（已达尺寸上限）";
+				details = "仅保存部分截图 · " + result.Message + " " + details;
 			}
-			if (!string.IsNullOrEmpty(result.Message))
+			else if (!string.IsNullOrEmpty(result.Message))
 			{
 				details += " · " + result.Message;
 			}
-			SetStatus(details + "。", result.Message == null && !result.LimitReached ? StatusKind.Ok : StatusKind.Warn);
+			SetStatus(details, result.Message == null && !partial ? StatusKind.Ok : StatusKind.Warn);
 			if (_settings.ShowTrayNotifications && _trayReady && !IsDisposed && !Disposing)
 			{
-				_trayIcon.ShowBalloonTip(2200, "LongShot 截图完成", details, result.Message == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
+				_trayIcon.ShowBalloonTip(partial ? 5000 : 2200,
+					partial ? "LongShot 仅保存部分截图" : "LongShot 截图完成",
+					details, result.Message == null && !partial ? ToolTipIcon.Info : ToolTipIcon.Warning);
 			}
 		}
 		else if (result.Status == CaptureResultStatus.Cancelled)

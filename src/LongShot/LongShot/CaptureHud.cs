@@ -24,6 +24,8 @@ public sealed class CaptureHud : Form
 
 	private readonly Label _status = new Label();
 
+	private const long NearLimitRows = 500;
+
 	private readonly ToolTip _toolTip = new ToolTip();
 
 	private readonly Button _done;
@@ -232,19 +234,21 @@ public sealed class CaptureHud : Form
 		Cursor = Cursors.WaitCursor;
 	}
 
-	public void SetIncomplete(string message)
+	public void SetIncomplete(string message, int rows)
 	{
-		SetTitle("内容不完整，未保存长图");
-		_status.Text = message;
+		bool canSave = rows > 0;
+		SetTitle(canSave ? "拼接中断，可保存已抓内容" : "未能抓取画面");
+		_status.Text = canSave ? $"已确认 {rows:N0} 行" : message;
 		_status.AccessibleDescription = message;
 		_toolTip.SetToolTip(_status, message);
-		_done.Text = "关闭";
+		_done.Text = canSave ? "保存" : "关闭";
+		_done.AccessibleName = canSave ? "保存已确认的部分截图" : "关闭截图";
 		_done.Enabled = true;
-		_cancel.Enabled = false;
-		_cancel.Visible = false;
+		_cancel.Enabled = canSave;
+		_cancel.Visible = canSave;
 	}
 
-	public void UpdateStatus(int segments, int rows, int skipped, bool limitReached)
+	public void UpdateStatus(int segments, int rows, int skipped, bool limitReached, long remainingRows = long.MaxValue)
 	{
 		if (limitReached)
 		{
@@ -252,6 +256,11 @@ public sealed class CaptureHud : Form
 			return;
 		}
 		string value = ((skipped > 0) ? $" · 跳过 {skipped} 帧" : string.Empty);
+		if (remainingRows >= 0 && remainingRows <= NearLimitRows)
+		{
+			_status.Text = $"接近上限：剩余约 {remainingRows} 行{value}";
+			return;
+		}
 		_status.Text = $"{segments} 段 · {rows} 行{value}";
 	}
 
